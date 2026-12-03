@@ -86,6 +86,7 @@ BIOS: Load User Default from USB →  固件自己把它写回活体变量，并
   ...
   ------------------------------------------------------------------
   Setup 变量：640 字节 @ 文件偏移 0x59
+  数字越小防掉压越强：1 最强 / 5 最弱；0 = Auto 不启用
 
 ── 操作 ──
   1) CPU Load-Line Calibration（防掉压，0=Auto 1..5=Level）
@@ -105,20 +106,7 @@ BIOS: Load User Default from USB →  固件自己把它写回活体变量，并
 > 窗口不会「一闪而过」—— 程序会等你操作或按回车才退出。
 > 在管道 / 脚本里调用时它不会进交互（不会挂死你的自动化），只打印速查。
 
-### 方式一：命令行
-
-界面分六块，从上到下走一遍就行：
-
-1. **档案** —— 打开 BIOS 导出的那个档案
-2. **档案信息与检查** —— 板型、版本、Setup 块位置；**板型不对会红字警告**
-3. **已知字段当前值** —— 只读表格，用来核对偏移表是否匹配（见下节）
-4. **修改** —— CPU LLC / SOC LLC 下拉框（`Auto` / `Level 1..5`），外加任意字节 `偏移=值`
-5. **输出** —— 输出路径、是否覆盖原文件、**仅预览**
-6. **日志** —— 完整操作记录 + 字节级 diff + 自检结果
-
-改完后点 **应用并写出**，再去 BIOS 载入那个档案。
-
-### 方式二：命令行
+### 命令行
 
 ```bash
 # 1) 看档案信息和当前值
@@ -129,6 +117,13 @@ asrock_profile set pbo2-test --llc 3
 
 # 3) 同时设定 SOC LLC 和另一个字节
 asrock_profile set pbo2-test --soc-llc 5 --byte 0x1B1=1
+
+# 3b) 电压：偏移 / 固定值（Setup+0x194 / 0x18C / 0x19B / 0x197）
+asrock_profile set pbo2-test --vcore-offset 25 -o voff25     # Vcore +25 mV
+asrock_profile set pbo2-test --vcore-offset -50 -o vneg50    # Vcore -50 mV
+asrock_profile set pbo2-test --vcore-fixed 1.35V -o vfix     # Vcore 固定 1.35 V
+asrock_profile set pbo2-test --soc-offset 60 -o soff60       # SOC +60 mV
+asrock_profile set pbo2-test --vcore-mode auto -o back2auto  # 只切回 Auto
 
 # 4) 只看改动，不写文件
 asrock_profile set pbo2-test --llc 3 --dry-run
@@ -266,14 +261,14 @@ Setup+0x1A6  VTT_DDR (mV)        = 650      ← 应约为上一行的一半
 
 | 偏移 | 名称 |
 |---|---|
-| `0x18B` | CPU Vcore Voltage mode |
-| `0x18C` | CPU Vcore Fixed Voltage (mV) |
+| `0x18B` | CPU Vcore Voltage mode（`0`=Auto `1`=Offset Mode `2`=Fixed Mode） |
+| `0x18C` | CPU Vcore Fixed Voltage（u32，单位 0.01 mV） |
 | **`0x190`** | **CPU Load-Line Calibration** ← Killer 上菜单里看不到，但值有效 |
 | **`0x191`** | **VDDCR_SOC Load-Line Calibration** |
-| `0x194` | CPU Vcore Offset Voltage |
-| `0x196` | VDDCR_SOC Voltage mode |
-| `0x197` | VDDCR_SOC Fixed Voltage (mV) |
-| `0x19B` | VDDCR_SOC Offset Voltage |
+| `0x194` | CPU Vcore Offset Voltage（**有符号** i16，单位 0.01 mV） |
+| `0x196` | VDDCR_SOC Voltage mode（同 `0x18B` 三态） |
+| `0x197` | VDDCR_SOC Fixed Voltage（u32，单位 0.01 mV） |
+| `0x19B` | VDDCR_SOC Offset Voltage（u16，单位 0.01 mV，只有正值） |
 | `0x1A4` | VDDP (mV) |
 | `0x1A6` | VTT_DDR (mV) |
 | `0x1A8` | DRAM Voltage (mV) |
@@ -281,16 +276,60 @@ Setup+0x1A6  VTT_DDR (mV)        = 650      ← 应约为上一行的一半
 | `0x1AC` | CPU VDD 1.8 Voltage (mV) |
 | `0x1AE` | 2.50V_PROM Voltage (mV) |
 | `0x1B0` | VPPM |
-| `0x1B1` | VDDCR SOC Voltage |
-| `0x1B2` | Vcore Offset Voltage |
+| `0x1B1` | VDDCR SOC Voltage（Killer 的**枚举**档位，11 档） |
+| `0x1B2` | Vcore Offset Voltage（Killer 的**枚举**档位，9 档） |
 | `0x233` | CPU Frequency and Voltage(VID) Change |
 | `0x262` | SoC/Uncore OC Mode |
 
 LLC 取值：`0` = Auto，`1..5` = Level 1..5。
+**数字越小防掉压越强** —— `1` 最强、`5` 最弱（用户实测确认）。
 任意未知字节都可以用 `--byte 0xNNN=VAL` 直接改（可重复，给多个就改多个）。
 
-字段别名：`cpu-llc` / `soc-llc` / `vddcr-soc-voltage` / `vcore-offset` / `vddp` / `vtt-ddr` /
+字段别名：`cpu-llc` / `soc-llc` / `vddcr-soc-voltage` / `vcore-offset` / `vcore-fixed` /
+`soc-offset` / `soc-fixed` / `vcore-mode` / `soc-mode` / `vddp` / `vtt-ddr` /
 `dram-voltage` / `vpmm` / `soc-uncore-oc-mode`；也可以直接写十六进制偏移（`0x190`）。
+
+## 电压：offset 与 fixed
+
+`Setup` 里有**两套**电压字段，别混：
+
+| | K4 那套（数值型，精细） | Killer 那套（枚举，粗糙） |
+|---|---|---|
+| Vcore | `0x18B` 模式 + `0x18C` 固定 + `0x194` 偏移 | `0x1B2` 九档：Auto / +65 / +130 / +200 / +250 / +325 / +400 / −50 / −100 mV |
+| SOC | `0x196` 模式 + `0x197` 固定 + `0x19B` 偏移 | `0x1B1` 十一档：Auto / +60 / +120 / +180 / +240 / +300 / +360 / +420 / −35 / −70 / −105 mV |
+| Killer 菜单里 | **零引用**（`0x18B`/`0x196` 只剩无 Prompt 的隐藏声明） | 有 question，但被 `SuppressIf QId 0x254 == 1` 压掉 |
+
+**单位是 0.01 mV（1 LSB）**，依据是 IFR 里的 `0x194`: `Min 0xD8F0(-10000)` /
+`Max 0x7530(30000)` / `Step 0x271(625)` ⇒ `-100.00 … +300.00 mV`、步进 `6.25 mV`。
+
+```bash
+# 偏移（自动把 0x18B/0x196 切成 Offset Mode）
+asrock_profile set pbo2-test --vcore-offset 25       # +25.00 mV → 存 2500 = C4 09
+asrock_profile set pbo2-test --vcore-offset -50      # -50.00 mV → 存 -5000 = 78 EC
+asrock_profile set pbo2-test --soc-offset 60
+
+# 固定值 / override（自动切成 Fixed Mode）
+asrock_profile set pbo2-test --vcore-fixed 1350      # mV
+asrock_profile set pbo2-test --vcore-fixed 1.35V     # 也接受 V 写法
+asrock_profile set pbo2-test --soc-fixed 1.1V
+
+# 只切模式（回 Auto 用这条，不动数值）
+asrock_profile set pbo2-test --vcore-mode auto
+asrock_profile set pbo2-test --soc-mode auto
+```
+
+规则与限制：
+
+- **`--vcore-offset` 和 `--vcore-fixed` 互斥**（共用 `0x18B`），SOC 同理；同时给会直接报错。
+- 给了电压值就别再给 `--vcore-mode` / `--soc-mode`，模式是自动切的。
+- 取值范围按 **IFR 字段定义**卡（Vcore 偏移 `-100…+300`、SOC 偏移 `0…+300`、
+  固定值 `0…2500 mV`），越界直接报错；`--vcore-fixed` 超过 `1550 mV`、
+  `--soc-fixed` 超过 `1300 mV` 会打 `[电压警告]` 但照写。
+- 2 字节字段的**高字节**在字节级 diff 里显示成「… 的高位字节」，不是「未知字段」。
+- **Killer 上这几个字段有没有驱动去消费，没有实证**。`0x190` 是实测有效的；
+  `0x194`/`0x18C`/`0x1B2` 改完是否真改变输出电压，要靠 SVI2 读数或稳定性来验。
+- **别名变更**：`vcore-offset` 以前指 `0x1B2`（枚举），现在指 `0x194`（数值）。
+  要用枚举档位就写 `vcore-offset-enum` / `vcore-offset-preset`，或直接 `--byte 0x1B2=7`。
 
 ## 档案格式（供适配其它板型／版本）
 
@@ -321,6 +360,15 @@ LLC 取值：`0` = Auto，`1..5` = Level 1..5。
 > **按相似度排序反而会把假的排到前面**。必须靠上面两条结构性约束。
 
 探测失败时用 `--setup-offset` / `--setup-size` 手工指定。
+
+`--setup-offset` 统一指 **Setup 变量数据的起点**（就是 `info` 里「Setup 变量位置: 0x59–…」那个 `0x59`）。
+它同时认得老写法：如果传的其实是「长度前缀位置」，工具会比对 `off-4` 与 `off` 两处的 u32，
+自动 +4 并打一行说明。显式给的 `--setup-size` 会覆盖自动探测结果（旧版本里它被静默忽略了）。
+
+> 这一段是 1.5.1 修的：以前 `--setup-offset` 单独给时按「前缀位置」解释、和 `--setup-size`
+> 一起给时按「数据起点」解释，差 4 字节且毫无提示 —— 实测会把文件 `0x1E5` 当成
+> `Setup+0x190` 写下去（那其实是 `Setup+0x18C` 的低字节）。现在四种写法都收敛到同一个起点，
+> 对不上长度前缀时会打 `[参数警告]`。
 
 ## 安全性 / 回滚
 
@@ -510,9 +558,10 @@ Pick a number, or paste a full path (q to quit): 1
   ...
   ------------------------------------------------------------------
   Setup variable: 640 bytes @ file offset 0x59
+  Lower number = stronger LLC: 1 strongest / 5 weakest; 0 = Auto (off)
 
 -- Actions --
-  1) CPU Load-Line Calibration (0=Auto 1..5=Level)
+  1) CPU Load-Line Calibration (anti-droop, 0=Auto 1..5=Level)
   2) VDDCR_SOC Load-Line Calibration (0=Auto 1..5=Level)
   3) Change an arbitrary byte (offset + value)
   4) Discard all pending changes
@@ -532,25 +581,16 @@ menu (skips the file-picking step).
 > When called from a pipe / script it does **not** enter interactive mode
 > (it would hang your automation); it just prints the cheat-sheet.
 
-### Command line
-
-Six panels, top to bottom:
-
-1. **File** — open the profile exported by the BIOS
-2. **Info & checks** — board, version, Setup block location; **board mismatch shows a red warning**
-3. **Known fields** — read-only table, use it to confirm the offset table matches (see below)
-4. **Edit** — CPU LLC / SOC LLC dropdowns (`Auto` / `Level 1..5`), plus arbitrary `offset=value` bytes
-5. **Output** — output path, overwrite-or-not, **preview only**
-6. **Log** — full operation log, byte-level diff, self-check result
-
-Click **Apply & write**, then load the resulting profile in the BIOS.
-
 ### CLI
 
 ```bash
 asrock_profile info pbo2-test                          # show info + current values
 asrock_profile set  pbo2-test --llc 3                  # CPU Load-Line = Level 3 (0=Auto, 1..5)
 asrock_profile set  pbo2-test --soc-llc 5 --byte 0x1B1=1
+asrock_profile set  pbo2-test --vcore-offset 25 -o voff25   # Vcore +25 mV
+asrock_profile set  pbo2-test --vcore-fixed 1.35V -o vfix   # Vcore fixed 1.35 V
+asrock_profile set  pbo2-test --soc-offset 60               # SOC +60 mV
+asrock_profile set  pbo2-test --vcore-mode auto             # back to Auto (mode only)
 asrock_profile set  pbo2-test --llc 3 --dry-run        # preview only
 asrock_profile get  pbo2-test cpu-llc                  # read one field
 asrock_profile dump   pbo2-test setup.bin              # export raw Setup block
@@ -692,14 +732,14 @@ Reverse-engineered on **X370 Killer SLI / X370 Gaming K4 10.50** (offsets inside
 
 | Offset | Name |
 |---|---|
-| `0x18B` | CPU Vcore Voltage mode |
-| `0x18C` | CPU Vcore Fixed Voltage (mV) |
+| `0x18B` | CPU Vcore Voltage mode (`0`=Auto `1`=Offset Mode `2`=Fixed Mode) |
+| `0x18C` | CPU Vcore Fixed Voltage (u32, unit 0.01 mV) |
 | **`0x190`** | **CPU Load-Line Calibration** ← hidden in the menu on Killer, but the value works |
 | **`0x191`** | **VDDCR_SOC Load-Line Calibration** |
-| `0x194` | CPU Vcore Offset Voltage |
-| `0x196` | VDDCR_SOC Voltage mode |
-| `0x197` | VDDCR_SOC Fixed Voltage (mV) |
-| `0x19B` | VDDCR_SOC Offset Voltage |
+| `0x194` | CPU Vcore Offset Voltage (**signed** i16, unit 0.01 mV) |
+| `0x196` | VDDCR_SOC Voltage mode (`0x18B` semantics) |
+| `0x197` | VDDCR_SOC Fixed Voltage (u32, unit 0.01 mV) |
+| `0x19B` | VDDCR_SOC Offset Voltage (u16, unit 0.01 mV, positive only) |
 | `0x1A4` | VDDP (mV) |
 | `0x1A6` | VTT_DDR (mV) |
 | `0x1A8` | DRAM Voltage (mV) |
@@ -707,16 +747,58 @@ Reverse-engineered on **X370 Killer SLI / X370 Gaming K4 10.50** (offsets inside
 | `0x1AC` | CPU VDD 1.8 Voltage (mV) |
 | `0x1AE` | 2.50V_PROM Voltage (mV) |
 | `0x1B0` | VPPM |
-| `0x1B1` | VDDCR SOC Voltage |
-| `0x1B2` | Vcore Offset Voltage |
+| `0x1B1` | VDDCR SOC Voltage (Killer's **enum**: 11 presets) |
+| `0x1B2` | Vcore Offset Voltage (Killer's **enum**: 9 presets) |
 | `0x233` | CPU Frequency and Voltage(VID) Change |
 | `0x262` | SoC/Uncore OC Mode |
 
 LLC values: `0` = Auto, `1..5` = Level 1..5.
+**Lower number = stronger LLC** — `1` is the strongest, `5` the weakest.
 Any unknown byte can be edited with `--byte 0xNNN=VAL` (repeat the flag to change several at once).
 
-Field aliases: `cpu-llc` / `soc-llc` / `vddcr-soc-voltage` / `vcore-offset` / `vddp` / `vtt-ddr` /
+Field aliases: `cpu-llc` / `soc-llc` / `vddcr-soc-voltage` / `vcore-offset` / `vcore-fixed` /
+`soc-offset` / `soc-fixed` / `vcore-mode` / `soc-mode` / `vddp` / `vtt-ddr` /
 `dram-voltage` / `vpmm` / `soc-uncore-oc-mode`; a hex offset (`0x190`) also works.
+
+## Voltage: offset and fixed
+
+There are **two** independent sets of voltage fields in `Setup`:
+
+| | K4 set (numeric, fine) | Killer set (enum, coarse) |
+|---|---|---|
+| Vcore | `0x18B` mode + `0x18C` fixed + `0x194` offset | `0x1B2`: Auto / +65 / +130 / +200 / +250 / +325 / +400 / −50 / −100 mV |
+| SOC | `0x196` mode + `0x197` fixed + `0x19B` offset | `0x1B1`: Auto / +60 / +120 / +180 / +240 / +300 / +360 / +420 / −35 / −70 / −105 mV |
+| In Killer's menu | **zero references** (`0x18B`/`0x196` survive only as hidden, prompt-less declarations) | questions exist, but sit inside `SuppressIf QId 0x254 == 1` |
+
+**The unit is 0.01 mV (1 LSB)**, derived from the IFR: `0x194` has `Min 0xD8F0(-10000)` /
+`Max 0x7530(30000)` / `Step 0x271(625)` ⇒ `-100.00 … +300.00 mV` in `6.25 mV` steps.
+
+```bash
+# offset (also switches 0x18B / 0x196 to Offset Mode)
+asrock_profile set pbo2-test --vcore-offset 25       # +25.00 mV -> stored 2500 = C4 09
+asrock_profile set pbo2-test --vcore-offset -50      # -50.00 mV -> stored -5000 = 78 EC
+asrock_profile set pbo2-test --soc-offset 60
+
+# fixed / override (switches the mode to Fixed)
+asrock_profile set pbo2-test --vcore-fixed 1350
+asrock_profile set pbo2-test --vcore-fixed 1.35V
+asrock_profile set pbo2-test --soc-fixed 1.1V
+
+# mode only (how you roll back to Auto; values untouched)
+asrock_profile set pbo2-test --vcore-mode auto
+```
+
+Rules:
+
+- `--vcore-offset` and `--vcore-fixed` are mutually exclusive (same mode byte), same for SOC.
+- Don't combine a voltage value with `--vcore-mode` / `--soc-mode`; the mode is implied.
+- Ranges come from the **IFR field definitions** (Vcore offset `-100…+300`, SOC offset `0…+300`,
+  fixed `0…2500 mV`); out-of-range is an error. `--vcore-fixed` above `1550 mV` or
+  `--soc-fixed` above `1300 mV` prints a `[voltage warning]` but still writes.
+- **Whether Killer's firmware actually consumes these fields is unproven.** `0x190` is verified;
+  for `0x194`/`0x18C`/`0x1B2` you have to confirm via SVI2 readings or stability.
+- **Alias change**: `vcore-offset` used to mean `0x1B2` (enum), now it means `0x194` (numeric).
+  Use `vcore-offset-enum` / `vcore-offset-preset` for the enum, or `--byte 0x1B2=7`.
 
 ## Profile format (for porting to other boards/versions)
 
@@ -750,6 +832,17 @@ structural constraints:
 > The two structural constraints above are what actually nail it.
 
 If detection fails, pass `--setup-offset` / `--setup-size` manually.
+
+`--setup-offset` always means **the start of the Setup payload** (the `0x59` in
+`Setup 变量位置: 0x59–…`). The old habit of passing the *length-prefix position* still works:
+the tool compares the u32 at `off-4` and at `off`, adds 4 automatically, and says so. An explicit
+`--setup-size` overrides the auto-detected size (older builds silently ignored it).
+
+> Fixed in 1.5.1: `--setup-offset` used to mean "prefix position" when given alone and "payload start"
+> when given together with `--setup-size` — a 4-byte difference with no warning. In practice
+> `--setup-offset 0x55 --setup-size 0x280` wrote file offset `0x1E5` as if it were `Setup+0x190`
+> (it is actually the low byte of `Setup+0x18C`). All four spellings now resolve to the same start,
+> and a mismatch against the length prefix raises an `[option warning]`.
 
 ## Safety / rollback
 

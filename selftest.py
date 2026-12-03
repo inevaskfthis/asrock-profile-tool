@@ -28,9 +28,9 @@ IS_WIN = sys.platform == "win32"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, 'asrock_profile.py')
 SRC = os.environ.get("ASR_SRC", r"H:/pbo2-test")
-#: 源档案的 sha256 —— 第 9 节用它证明「所有操作都是只读的」
-SRC_SHA = (hashlib.sha256(open(SRC, "rb").read()).hexdigest()
-          if os.path.exists(SRC) else "")
+#: 源档案的 sha256 —— 第 9 节用它证明「所有操作都是只读的」。
+#: ⚠ 真正赋值在下面「SRC 最终确定之后」—— 这里先占位。
+SRC_SHA = ""
 TMP = tempfile.mkdtemp(prefix="asr_test_")
 
 #: 工具现在会自动探测语言（POSIX 上 LANG=en_US.UTF-8 会选英文），
@@ -108,6 +108,10 @@ if not os.path.exists(SRC):
     # 没有真实档案（典型：Linux / macOS / CI）⇒ 合成一份格式合法的，让结构性用例照跑
     SRC = make_synthetic_profile(os.path.join(TMP, "synthetic-profile"))
     SYNTHETIC = True
+
+# ⚠ 必须等 SRC **定下来**再算哈希。以前这行写在文件开头（回退之前），
+#   本机没有真档案时拿到的是空串，第 3 节的「原始档案 sha256 未变」就永远失败。
+SRC_SHA = hashlib.sha256(open(SRC, "rb").read()).hexdigest()
 
 print("=" * 70)
 print("0. 环境")
@@ -421,6 +425,19 @@ for node in ast.walk(tree):
             if isinstance(a, ast.Constant) and isinstance(a.value, str):
                 wrapped_keys.add(a.value)
 
+# ⚠ 结构性守卫：T() 的首参必须是字面量。
+#   反例：T("...%d..." % x) —— T 收到的是**已格式化**的串，
+#   永远查不到译文（英文模式漏中文），而且它不是"缺 key"（根本没登记），
+#   双向一致性检查发现不了。实测踩过 3 处。
+nonlit = [n.lineno for n in ast.walk(tree)
+          if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+          and n.func.id == "T" and n.args
+          and not isinstance(n.args[0], ast.Constant)]
+check("T() 的首参全是字面量（防「% 写在 T 里」导致永久漏译）", not nonlit)
+if nonlit:
+    for ln in nonlit:
+        print("        L%d: %s" % (ln, src_text.split("\n")[ln - 1].strip()[:76]))
+
 print("      源码里被 T() 包住的字面量 %d 条；EN 表 %d 条"
       % (len(wrapped_keys), len(M.EN)))
 check("没有未翻译的字面量", not (wrapped_keys - set(M.EN)))
@@ -460,11 +477,14 @@ print("=" * 70)
 IA_HOME = os.path.dirname(os.path.abspath(__file__))
 
 
-def drive(script, args=(), lang=None):
+def drive(script, args=(), lang=None, force_color=False):
     env = dict(ENV_ZH, IA_HOME=IA_HOME, IA_SCRIPT="|".join(script))
     env.pop("ASR_LANG", None)
     if lang:
         env["ASR_LANG"] = lang
+    if force_color:
+        # 模拟双击：stdout.isatty() 为真。若工具还残留着色逻辑，这一支会吐 ANSI
+        env["IA_FORCE_COLOR"] = "1"
     r = subprocess.run([PY, os.path.join(IA_HOME, "_ia_driver.py")] + list(args),
                        capture_output=True, text=True, encoding="utf-8",
                        errors="replace", env=env)
@@ -522,6 +542,27 @@ ia4 = drive(["0"], [SRC], lang="en")
 check("英文：偏移表标题", "Current values" in ia4)
 check("英文：操作菜单", "Actions" in ia4)
 check("英文：退出提示", "Bye" in ia4)
+# ★ 只断言"英文出现了"不够 —— 还必须断言"中文没剩下"，否则漏译照样溜过去
+_ia4_leak = sorted(set(CJK_RE.findall(ia4)))
+check("英文交互：零中文漏译", not _ia4_leak, "".join(_ia4_leak)[:40])
+check("英文交互：菜单项也译了（不是只译了 3~6 项）",
+      "Load-Line Calibration (" in ia4 and "防掉压" not in ia4)
+
+# ★★ 真 TTY 分支（stdout.isatty() 为真）—— 以前的测试全跑在管道下，
+#    这一支从没被执行过，真控制台里的 "□[36m…□[0m" 就是这么漏出去的。
+ia5 = drive(["0"], [SRC], force_color=True)
+check("真 TTY 分支：输出零 ANSI 转义", "\x1b" not in ia5)
+check("真 TTY 分支：无 [36m / [0m 残留",
+      "[36m" not in ia5 and "[0m" not in ia5)
+check("真 TTY 分支：偏移表照常显示", "当前偏移表" in ia5)
+ia5_en = drive(["0"], [SRC], lang="en", force_color=True)
+check("真 TTY 分支（英文）：零 ANSI", "\x1b" not in ia5_en)
+check("真 TTY 分支（英文）：零中文", not CJK_RE.search(ia5_en))
+
+# ★ LLC 档位方向：数字越小防掉压越强（用户确认）—— 界面必须说清，否则容易选反
+check("交互：LLC 档位标注了强度方向", "数字越小防掉压越强" in ia5)
+check("交互：LLC 档位后缀不重复",
+      not re.search(r"\(Level \d\) \(Level \d\)", ia5))
 
 # --- 非交互终端（管道 / 脚本调用）绝不能进交互，否则会挂死 ---
 r = subprocess.run([PY, TOOL], capture_output=True, text=True,

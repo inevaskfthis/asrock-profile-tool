@@ -39,7 +39,7 @@ import subprocess
 import sys
 from collections import Counter
 
-__version__ = "1.4.0"
+__version__ = "1.5.1"
 __author__ = "inevaskfthis"
 
 # 若被以 --noconsole 方式打包（sys.stdout 为 None），print 会崩；这里兜底。
@@ -234,7 +234,7 @@ def no_change_text() -> str:
 
     为什么不写成类属性：类体在**导入时**求值，语言一换就固化了。
     """
-    return T(T("(不改)"))
+    return T("(不改)")
 
 
 def _extract_lang(argv):
@@ -257,6 +257,29 @@ def _extract_lang(argv):
         out.append(a)
         i += 1
     return val, out
+
+
+#: 取值可能带负号的选项（`--vcore-offset -0.05V` 会被 argparse 当成选项名）
+NEG_VALUE_FLAGS = ("--vcore-offset", "--vcore-fixed", "--soc-offset", "--soc-fixed")
+
+
+def _join_negative_values(argv):
+    """把 `--vcore-offset -0.05V` 粘成 `--vcore-offset=-0.05V`。
+
+    argparse 只把**纯数字形状**的负值（`-50`、`-0.05`）认成参数值；
+    带单位后缀的 `-0.05V` 会被当成未知选项，报 "expected one argument"（实测）。
+    粘成 `=` 形式就绕开了，而且不影响正常写法。
+    """
+    out, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in NEG_VALUE_FLAGS and i + 1 < len(argv) and argv[i + 1].startswith("-"):
+            out.append(a + "=" + argv[i + 1])
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -286,13 +309,13 @@ KNOWN_VERSIONS = {
 KNOWN_FIELDS = [
     # offset, size, kind, name
     (0x18B, 1, "mode",  "CPU Vcore Voltage mode"),
-    (0x18C, 4, "raw",   "CPU Vcore Fixed Voltage (mV)"),
+    (0x18C, 4, "mvfix", "CPU Vcore Fixed Voltage"),
     (0x190, 1, "llc",   "CPU Load-Line Calibration"),
     (0x191, 1, "llc",   "VDDCR_SOC Load-Line Calibration"),
-    (0x194, 2, "raw",   "CPU Vcore Offset Voltage"),
+    (0x194, 2, "mvoff", "CPU Vcore Offset Voltage"),
     (0x196, 1, "mode",  "VDDCR_SOC Voltage mode"),
-    (0x197, 4, "raw",   "VDDCR_SOC Fixed Voltage (mV)"),
-    (0x19B, 2, "raw",   "VDDCR_SOC Offset Voltage"),
+    (0x197, 4, "mvfix", "VDDCR_SOC Fixed Voltage"),
+    (0x19B, 2, "mvoff", "VDDCR_SOC Offset Voltage"),
     (0x1A4, 2, "mv",    "VDDP (mV)"),
     (0x1A6, 2, "mv",    "VTT_DDR (mV)"),
     (0x1A8, 2, "mv",    "DRAM Voltage (mV)"),
@@ -317,7 +340,18 @@ ALIASES = {
     "socllc": 0x191,
     "vddcr-soc-llc": 0x191,
     "vddcr-soc-voltage": 0x1B1,
-    "vcore-offset": 0x1B2,
+    "soc-voltage-preset": 0x1B1,
+    # ⚠ 0x1B2 / 0x1B1 是 Killer 那套**枚举**（9/11 档预设），不是数值 mV。
+    #   以前 `vcore-offset` 指向 0x1B2；现在它指向真正的数值字段 0x194，
+    #   枚举改用 -preset / -enum 后缀（见 README「别名变更」）。
+    "vcore-offset-enum": 0x1B2,
+    "vcore-offset-preset": 0x1B2,
+    "vcore-offset": 0x194,
+    "vcore-fixed": 0x18C,
+    "soc-offset": 0x19B,
+    "soc-fixed": 0x197,
+    "vcore-mode": 0x18B,
+    "soc-mode": 0x196,
     "vddp": 0x1A4,
     "vtt-ddr": 0x1A6,
     "dram-voltage": 0x1A8,
@@ -338,6 +372,37 @@ LLC_OPTIONS = {
 #: 需要按 0..5 校验的偏移
 LLC_OFFSETS = (0x190, 0x191)
 
+#: CPU / SOC 电压模式（Setup+0x18B / +0x196）：0=Auto 1=Offset Mode 2=Fixed Mode
+#: 出处：X370 Gaming K4 10.50 IFR 的 OneOf 定义（Killer 上这两条被删了，但字段还在）
+VOLT_MODE_OPTIONS = {0: "Auto", 1: "Offset Mode", 2: "Fixed Mode"}
+VOLT_MODE_BY_NAME = {"auto": 0, "offset": 1, "fixed": 2}
+
+#: 电压数值字段表。
+#:
+#: **单位统一为 0.01 mV（1 LSB）** —— 与 IFR 里的 Min/Max/Step 同一套刻度：
+#:   0x194  Min 0xD8F0(-10000) / Max 0x7530(30000) / Step 0x271(625)
+#:   ⇒ 范围 -100.00 .. +300.00 mV，步进 6.25 mV
+#: 实测互证：H:/llc3-voff25 里 `C4 09` = 2500，文件名写的是 voff25 ⇒ 1 LSB = 0.01 mV。
+#:
+#:   off/size  字段本身            mode/on  写值时要顺带切到的模式字段和值
+#:   lo/hi     字段编码范围        limit    超出就提醒的实用上限（None = 不提醒）
+VOLT_FIELDS = {
+    "vcore-offset": dict(off=0x194, size=2, mode=0x18B, on=1, lo=-10000, hi=30000,
+                         limit=None, label="CPU Vcore Offset"),
+    "vcore-fixed":  dict(off=0x18C, size=4, mode=0x18B, on=2, lo=0, hi=250000,
+                         limit=155000, label="CPU Vcore Fixed"),
+    "soc-offset":   dict(off=0x19B, size=2, mode=0x196, on=1, lo=0, hi=30000,
+                         limit=None, label="VDDCR_SOC Offset"),
+    "soc-fixed":    dict(off=0x197, size=4, mode=0x196, on=2, lo=0, hi=250000,
+                         limit=130000, label="VDDCR_SOC Fixed"),
+}
+
+#: 同一路电压的 offset / fixed 互斥（两者共用同一个模式字段）
+VOLT_GROUPS = (("vcore-offset", "vcore-fixed"), ("soc-offset", "soc-fixed"))
+
+#: 模式字段（渲染成 "1 (Offset Mode)" 用）
+VOLT_FIELD_MODES = (0x18B, 0x196)
+
 def unknown_board_hint():
     """没收录的板型 / 可疑偏移表时给用户的提示。
 
@@ -349,42 +414,6 @@ def unknown_board_hint():
         "    且 Setup+0x1A6 VTT_DDR 约为它的一半。\n"
         "    数值明显不合理 ⇒ **不要改**，先把 `info` 输出贴到 issue 补字段表。")
     )
-
-# 输出着色（仅在 TTY 上启用）
-_TTY = sys.stdout.isatty()
-
-
-def set_color(enabled: bool):
-    """全局开关 ANSI 着色（GUI 里关掉）。"""
-    global _TTY
-    _TTY = bool(enabled)
-
-
-def _c(code: str, text: str) -> str:
-    if not _TTY:
-        return text
-    return "\033[%sm%s\033[0m" % (code, text)
-
-
-def red(t: str) -> str:
-    return _c("31", t)
-
-
-def green(t: str) -> str:
-    return _c("32", t)
-
-
-def yellow(t: str) -> str:
-    return _c("33", t)
-
-
-def cyan(t: str) -> str:
-    return _c("36", t)
-
-
-def bold(t: str) -> str:
-    return _c("1", t)
-
 
 # --------------------------------------------------------------------------- #
 # 档案解析
@@ -440,11 +469,18 @@ class Profile:
 
         self.body_len = struct.unpack_from("<I", self.data, 0x3A)[0]
 
+        self._bounds_warn = None
         if setup_off is None:
-            setup_off, setup_size = self._autodetect()
-        elif setup_size is None:
-            setup_size = struct.unpack_from("<I", self.data, setup_off)[0]
-            setup_off += 4
+            setup_off, auto_size = self._autodetect()
+            if setup_size is not None and setup_size != auto_size:
+                # 显式给了尺寸就以他为准 —— 旧代码在这个分支里把它**静默丢掉**了
+                self._detect_note = (self._detect_note or "") + (
+                    "\n        " + T("已按你给的 --setup-size 0x%X 覆盖自动探测得到的 0x%X")
+                    % (setup_size, auto_size))
+            else:
+                setup_size = auto_size
+        else:
+            setup_off, setup_size = self._manual_bounds(setup_off, setup_size)
 
         self.setup_off = setup_off
         self.setup_size = setup_size
@@ -454,6 +490,65 @@ class Profile:
                 % (setup_off, setup_off + setup_size, len(self.data))
             )
         self._orig = bytes(data)
+
+    def _manual_bounds(self, off: int, size):
+        """解析手工给的 (--setup-offset, --setup-size)，返回 (数据起点, 长度)。
+
+        ⚠ 历史包袱：这两个参数以前有两种含义 ——
+
+            只给 offset      → 当成「长度前缀位置」，代码自己 +4
+            同时给 size      → 当成「数据起点」，不 +4
+
+        差 4 字节，而且**没有任何提示**。实测后果：`--setup-offset 0x55
+        --setup-size 0x280` 会把文件 0x1E5 当成 Setup+0x190 写下去，
+        实际改的是 CPU Vcore Fixed 的低字节，`set` 全程一声不响。
+
+        现在的规则：**统一按「数据起点」解释**，但认得出老写法 ——
+
+          ① off-4 处的 u32 == size   ⇒ 标准用法（数据起点），不出声
+          ② off 处的 u32 == size     ⇒ 给的是前缀位置，自动 +4，说明一句
+          ③ off < 4（没有前缀可查）  ⇒ 按数据起点，不出声
+          ④ 两个都对不上             ⇒ 按数据起点放行，但挂 [参数警告]
+
+        没给 size 时反过来：用 off-4 的前缀当长度；不行再试 off 处的前缀。
+        """
+
+        def u32(at):
+            if at < 0 or at + 4 > len(self.data):
+                return None
+            return struct.unpack_from("<I", self.data, at)[0]
+
+        def plausible(v, data_at):
+            return (v is not None and SETUP_SIZE_MIN <= v <= SETUP_SIZE_MAX
+                    and data_at + v <= len(self.data))
+
+        before, at = u32(off - 4), u32(off)
+        prefix_note = T("手动给的是**长度前缀位置**（0x%X），已 +4 → 数据起点 0x%X")
+
+        if size is not None:
+            if off < 4:
+                return off, size                      # ③ 原始数据块，没前缀可校验
+            if before == size:
+                return off, size                      # ①
+            if at == size:                            # ② 老写法
+                self._detect_note = prefix_note % (off, off + 4)
+                return off + 4, size
+            self._bounds_warn = T(                    # ④ 对不上，放行但叫一声
+                "手动指定的偏移对不上长度前缀：0x%X 处的 u32 是 %s，"
+                "与 --setup-size 0x%X 不符。\n"
+                "    已按「数据起点」解释；若这不是你要的位置，"
+                "请核对 --setup-offset / --setup-size。") % (
+                    off - 4, ("0x%X" % before) if before is not None else T("读不到"), size)
+            return off, size
+
+        if plausible(before, off):                    # ①没给 size，前缀在 off-4
+            return off, before
+        if plausible(at, off + 4):                    # ②没给 size，前缀在 off
+            self._detect_note = prefix_note % (off, off + 4)
+            return off + 4, at
+        raise ProfileError(
+            T("无法从偏移 0x%X 推出 Setup 变量长度：那里既不是有效的长度前缀，"
+              "也不是合法的数据起点。\n  请同时用 --setup-offset 和 --setup-size 指定。") % off)
 
     # -- 探测 --------------------------------------------------------------- #
 
@@ -511,7 +606,7 @@ class Profile:
                      ", ".join("@0x%X/0x%X(%.0f%%)" % (o, v, s * 100)
                                for o, v, s in cands[1:6]))
         if val != 0x280:
-            note += ("\n        " + yellow(T("注意")) +
+            note += ("\n        " + T("注意") +
                      T("：尺寸不是常见的 0x280，请用 info 核对字段值是否合理"))
         self._detect_note = note
         return off + 4, val
@@ -560,6 +655,19 @@ class Profile:
             return name or "Load-Line Calibration"
         return name or T("(未知字段)")
 
+    def describe_byte(self, offset: int) -> str:
+        """给「某一个字节」写名字。
+
+        多字节字段（0x18C/0x194/0x197/0x19B）逐字节打印 diff 时，第二、
+        三、四个字节本身不是已知字段 —— 别让它显示成「(未知字段)」。
+        """
+        if offset in FIELD_BY_OFFSET:
+            return self.describe_field(offset)
+        for off, size, kind, name in KNOWN_FIELDS:
+            if off < offset < off + size:
+                return T("%s 的高位字节") % name
+        return T("(未知字段)")
+
 
 def load(path: str, setup_off: int = None, setup_size: int = None) -> Profile:
     with open(path, "rb") as f:
@@ -574,6 +682,8 @@ def load(path: str, setup_off: int = None, setup_size: int = None) -> Profile:
 #: 警告级别
 WARN = "warn"
 ERROR = "error"
+VOLT_WARN = "volt"
+BOUNDS_WARN = "bounds"
 
 
 def board_warnings(p: Profile):
@@ -608,6 +718,9 @@ def board_warnings(p: Profile):
                 "改前请核对字段值是否合理。") % (p.version, T("、").join(sorted(known)))
             ))
 
+    if getattr(p, "_bounds_warn", None):
+        out.append((BOUNDS_WARN, p._bounds_warn))
+
     out.extend(_sanity_warnings(p))
     return out
 
@@ -627,7 +740,16 @@ def _sanity_warnings(p: Profile):
         vtt = p.get_field(0x1A6, 2)
     except ProfileError:
         return out
-    if 800 <= dram <= 2000 and abs(vtt * 2 - dram) > 60:
+    if dram == 0:
+        # 读成 0 说明这一段根本不是 Setup 块（偏移指错 / 偏移表不匹配）。
+        # 旧代码在这里**静默跳过**整段自检 —— 恰好放过了最该拦的那种情况。
+        out.append((
+            WARN,
+            T("字段自检无法进行：Setup+0x1A8 读出 0 mV，而 DRAM 电压不可能是 0。\n"
+              "    这说明 Setup 偏移指错了位置（或偏移表与这个档案不匹配）—— "
+              "**请不要继续改写**。")
+        ))
+    elif 800 <= dram <= 2000 and abs(vtt * 2 - dram) > 60:
         out.append((
             WARN,
             T("字段自检异常：Setup+0x1A8 DRAM Voltage = %d mV，"
@@ -638,14 +760,20 @@ def _sanity_warnings(p: Profile):
     return out
 
 
-def format_warnings(warns, color: bool = True) -> str:
+def format_warnings(warns) -> str:
     """把警告列表渲染成多行文本。"""
     if not warns:
         return ""
-    paint = (lambda f, t: f(t)) if color else (lambda f, t: t)
     lines = []
     for level, msg in warns:
-        tag = paint(red, T("[版型警告]")) if level == WARN else paint(red, T("[错误]"))
+        if level == WARN:
+            tag = T("[版型警告]")
+        elif level == VOLT_WARN:
+            tag = T("[电压警告]")
+        elif level == BOUNDS_WARN:
+            tag = T("[参数警告]")
+        else:
+            tag = T("[错误]")
         lines.append("%s %s" % (tag, msg))
     return "\n".join(lines)
 
@@ -932,13 +1060,13 @@ def cmd_detect(args):
                                  args.setup_size or 0x280)
     for ln in lines:
         if ln.startswith("⇒") or T("一致 ✔") in ln or T("不一致 ✘") in ln:
-            print(cyan(ln))
+            print(ln)
         elif "✘" in ln or "⚠" in ln:
-            print(yellow(ln))
+            print(ln)
         else:
             print(ln)
     print()
-    print(bold(verdict))
+    print(verdict)
     return 0
 
 
@@ -976,7 +1104,7 @@ def field_lines(p: Profile) -> list:
         if off + size > p.setup_size:
             continue
         v = p.get_field(off, size)
-        shown = _fmt_value(off, v) if size == 1 else str(v)
+        shown = _fmt_field(off, size, v)
         L.append("  Setup+0x%03X  %-46s = %s" % (off, name, shown))
     return L
 
@@ -985,9 +1113,34 @@ def field_lines(p: Profile) -> list:
 # 命令实现
 # --------------------------------------------------------------------------- #
 
-def _fmt_value(offset: int, value: int) -> str:
+def _fmt_value(offset: int, value: int, size: int = None) -> str:
+    """把一个字段的原始整数渲染成人话（未知字段就原样打数字）。"""
     if offset in LLC_OFFSETS:
         return "%d (%s)" % (value, LLC_OPTIONS.get(value, "?"))
+    if offset in VOLT_FIELD_MODES:
+        return "%d (%s)" % (value, VOLT_MODE_OPTIONS.get(value, "?"))
+    fld = FIELD_BY_OFFSET.get(offset)
+    kind = fld[1] if fld else "raw"
+    if kind == "mvoff":
+        # 0x194 有符号（IFR Min 0xD8F0 = -10000）；0x19B 无符号（Min 0）
+        raw = value - 0x10000 if offset == 0x194 and value >= 0x8000 else value
+        return "%+.2f mV (%d)" % (raw / 100.0, raw)
+    if kind == "mvfix":
+        return "%.3f V (%d)" % (value / 100000.0, value)
+    return str(value)
+
+
+def _fmt_field(offset: int, size: int, value: int) -> str:
+    """按字段宽度渲染。
+
+    1 字节一律走 _fmt_value；多字节只有电压字段转成人话，
+    其余保持 str(value) —— 老输出（DRAM/VTT/VDDP …）一个字都不变。
+    """
+    if size == 1:
+        return _fmt_value(offset, value)
+    fld = FIELD_BY_OFFSET.get(offset)
+    if fld and fld[1] in ("mvoff", "mvfix"):
+        return _fmt_value(offset, value, size)
     return str(value)
 
 
@@ -1000,7 +1153,7 @@ def cmd_info(args):
         print()
         print(format_warnings(warns))
     print()
-    print(bold(T("已知字段当前值:")))
+    print(T("已知字段当前值:"))
     for line in field_lines(p):
         print(line)
     if args.dump_setup:
@@ -1037,8 +1190,16 @@ def _resolve_target(spec: str) -> int:
         )
 
 
-def build_plan(p: Profile, llc=None, soc_llc=None, raw_bytes=None):
-    """构造改动计划 [(offset, size, new_value), ...]（纯逻辑，CLI/GUI 共用）。"""
+def build_plan(p: Profile, llc=None, soc_llc=None, raw_bytes=None, volts=None,
+               modes=None):
+    """构造改动计划 [(offset, size, new_value), ...]（纯逻辑，CLI/GUI 共用）。
+
+    - `raw_bytes`：既吃 `(offset, value)` 也吃 `(offset, size, value)` ——
+      交互菜单仍传两元组，多字节字段传三元组。
+    - `volts`：`[("vcore-offset", 2500), ...]`，值是 **0.01 mV 单位**；
+      写值的同时把对应的模式字段切到 Offset/Fixed（BIOS 里就是这样联动的）。
+    - `modes`：`[("vcore", 0), ...]`，只切模式、不动数值（回 Auto 用）。
+    """
     plan = []
     if llc is not None:
         _check_llc(llc)
@@ -1046,18 +1207,38 @@ def build_plan(p: Profile, llc=None, soc_llc=None, raw_bytes=None):
     if soc_llc is not None:
         _check_llc(soc_llc)
         plan.append((0x191, 1, soc_llc))
-    for off, val in (raw_bytes or []):
-        _check_off_spec(p, off)
-        if not 0 <= val <= 0xFF:
-            raise ProfileError(T("字节值必须在 0..255（Setup+0x%03X 给的是 %d）") % (off, val))
-        plan.append((off, 1, val))
+    for item in (raw_bytes or []):
+        if len(item) == 3:
+            off, size, val = item
+        else:
+            off, val = item
+            size = 1
+        _check_off_spec(p, off, size)
+        if not 0 <= val < (1 << (8 * size)):
+            if size == 1:
+                raise ProfileError(T("字节值必须在 0..255（Setup+0x%03X 给的是 %d）")
+                                   % (off, val))
+            raise ProfileError(T("值必须在 0..%d（Setup+0x%03X 给的是 %d）")
+                               % ((1 << (8 * size)) - 1, off, val))
+        plan.append((off, size, val))
+    for key, units in (volts or []):
+        f = VOLT_FIELDS[key]
+        _check_volt(key, units)
+        plan.append((f["mode"], 1, f["on"]))
+        plan.append((f["off"], f["size"], units & ((1 << (8 * f["size"])) - 1)))
+    for key, mode_val in (modes or []):
+        plan.append((0x18B if key == "vcore" else 0x196, 1, mode_val))
     return plan
 
 
-def _check_off_spec(p: Profile, off: int):
-    if off < 0 or off + 1 > p.setup_size:
+def _check_off_spec(p: Profile, off: int, size: int = 1):
+    if off < 0 or off + size > p.setup_size:
+        if size == 1:
+            raise ProfileError(
+                T("偏移 0x%X 超出 Setup 变量范围 [0, 0x%X)") % (off, p.setup_size))
         raise ProfileError(
-            T("偏移 0x%X 超出 Setup 变量范围 [0, 0x%X)") % (off, p.setup_size))
+            T("偏移 0x%X（%d 字节）超出 Setup 变量范围 [0, 0x%X)")
+            % (off, size, p.setup_size))
 
 
 def apply_plan(p: Profile, plan, quiet: bool = False):
@@ -1065,10 +1246,11 @@ def apply_plan(p: Profile, plan, quiet: bool = False):
     diffs = []
     for off, size, val in plan:
         old = p.get_field(off, size)
-        if size == 1 and old == val:
+        if old == val:
             if not quiet:
                 print(T("%s Setup+0x%03X %s 已经是 %s，跳过") % (
-                    yellow(T("[跳过]")), off, p.describe_field(off), _fmt_value(off, val)))
+                    T("[跳过]"), off, p.describe_field(off),
+                    _fmt_field(off, size, val)))
             continue
         p.set_field(off, size, val)
         diffs.append((off, size, old, val))
@@ -1080,21 +1262,63 @@ def cmd_set(args):
 
     raw = []
     for item in (args.byte or []):
-        off = _resolve_target(item.split("=", 1)[0])
-        val = int(item.split("=", 1)[1], 0)
+        # ⚠ 必须先查有没有 '=' —— 少写一个等号，下面 item.split("=",1)[1]
+        #   会直接抛 IndexError，用户看到的是一屏 Python traceback 而不是提示
+        #   （实测：`--byte 0x190` 就是这么崩的）
+        if "=" not in item:
+            raise ProfileError(
+                T("--byte 的格式是 OFF=VAL（如 0x1B1=1），这一项缺少 '='：%s") % item)
+        off_s, val_s = item.split("=", 1)
+        off = _resolve_target(off_s)
+        try:
+            val = int(val_s, 0)
+        except ValueError:
+            raise ProfileError(T("--byte 的值不是数字：%s（应为 0..255）") % val_s)
         raw.append((off, val))
 
-    if args.llc is None and args.soc_llc is None and not raw:
-        raise ProfileError(T("没有指定要改什么。用 --llc / --soc-llc / --byte，或 -h 看帮助"))
+    volts = list(args_volts(args))
+    modes = list(args_modes(args))
 
-    plan = build_plan(p, args.llc, args.soc_llc, raw)
+    if args.llc is None and args.soc_llc is None and not raw and not volts and not modes:
+        raise ProfileError(T("没有指定要改什么。用 --llc / --soc-llc / --byte / "
+                             "--vcore-offset / --vcore-fixed / --soc-offset / "
+                             "--soc-fixed / --vcore-mode / --soc-mode，或 -h 看帮助"))
+
+    _check_volt_conflicts(volts, modes)
+
+    plan = build_plan(p, args.llc, args.soc_llc, raw, volts, modes)
     diffs = apply_plan(p, plan)
     if not diffs:
         print(T("\n没有任何改动。"))
         return 0
 
-    _report_and_write(p, args, diffs)
+    _report_and_write(p, args, diffs, volt_warnings(volts))
     return 0
+
+
+#: `set` 的电压选项 → (字段键, 命令行写法)。写成模块级常量：语言切换后 T() 还要能用。
+VOLT_CLI = (
+    ("vcore-offset", "--vcore-offset"),
+    ("vcore-fixed", "--vcore-fixed"),
+    ("soc-offset", "--soc-offset"),
+    ("soc-fixed", "--soc-fixed"),
+)
+
+
+def args_volts(args):
+    """从命令行参数里取出 [(字段键, 0.01 mV 单位值), ...]。"""
+    for key, flag in VOLT_CLI:
+        raw = getattr(args, key.replace("-", "_"), None)
+        if raw is not None:
+            yield key, _parse_mv(raw, flag)
+
+
+def args_modes(args):
+    """从命令行参数里取出 [("vcore"|"soc", 0|1|2), ...]。"""
+    for key in ("vcore", "soc"):
+        val = getattr(args, key + "_mode", None)
+        if val is not None:
+            yield key, VOLT_MODE_BY_NAME[val]
 
 
 def _check_llc(v: int):
@@ -1102,24 +1326,106 @@ def _check_llc(v: int):
         raise ProfileError(T("Load-Line 等级只能是 0..5（0=Auto），给的是 %d") % v)
 
 
-def _report_and_write(p: Profile, args, changes):
-    warns = board_warnings(p)
+def _parse_mv(text: str, flag: str) -> int:
+    """把 '25' / '-50' / '25.5' / '1.35V' 解析成 **0.01 mV 单位**的整数。
+
+    这个刻度不是自己定的：Setup+0x194 在 IFR 里 Min 0xD8F0(-10000)、
+    Max 0x7530(30000)、Step 0x271(625)，对上 -100..+300 mV / 6.25 mV 步进
+    ⇒ 1 LSB = 0.01 mV。档案 H:/llc3-voff25 里存的 C4 09 = 2500 也是这么对上的。
+    """
+    s = (text or "").strip().lower().replace(" ", "")
+    scale = 100.0                       # 默认按 mV
+    if s.endswith("mv"):
+        s = s[:-2]
+    elif s.endswith("v"):
+        s = s[:-1]
+        scale = 100000.0                # 按 V 给，换算成 0.01 mV
+    try:
+        v = float(s)
+    except ValueError:
+        raise ProfileError(
+            T("%s 需要一个电压数（如 25 / -50 / 25.5 / 1.35V），给的是 %r") % (flag, text))
+    units = v * scale
+    r = int(round(units))
+    if abs(units - r) > 0.001:
+        raise ProfileError(
+            T("%s 的分辨率是 0.01 mV，%r 换算不成整数（%g）") % (flag, text, units))
+    return r
+
+
+def _fmt_units(key: str, units: int) -> str:
+    """把「用户输入或越界的单位值」渲染成人话 —— **不做符号回绕**。
+
+    `_fmt_field` 是按已存进字段的字节渲染的（16 位负数靠 >=0x8000 判断），
+    拿它显示越界输入（如 +400 mV = 40000）会变成 -255.36 mV，误导人。
+    """
+    f = VOLT_FIELDS[key]
+    if f["size"] == 4:
+        return "%.3f V (%d)" % (units / 100000.0, units)
+    return "%+.2f mV (%d)" % (units / 100.0, units)
+
+
+def _check_volt(key: str, units: int):
+    """按 IFR 里的字段范围校验（不是按「我觉得安全」校验）。"""
+    f = VOLT_FIELDS[key]
+    if not f["lo"] <= units <= f["hi"]:
+        raise ProfileError(
+            T("%s 超出字段范围：%s .. %s（给的是 %s）") % (
+                f["label"],
+                _fmt_units(key, f["lo"]),
+                _fmt_units(key, f["hi"]),
+                _fmt_units(key, units)))
+
+
+def volt_warnings(volts) -> list:
+    """字段范围之内的「实用上限」提醒（不拦，只提醒）。"""
+    out = []
+    for key, units in (volts or []):
+        f = VOLT_FIELDS[key]
+        if f["limit"] is not None and units > f["limit"]:
+            out.append((VOLT_WARN,
+                        T("%s = %s 超过常规安全上限 %s（仍然会写进去，后果自负）") % (
+                            f["label"],
+                            _fmt_units(key, units),
+                            _fmt_units(key, f["limit"]))))
+    return out
+
+
+def _check_volt_conflicts(volts, modes):
+    """offset / fixed / 显式模式三者互斥性检查（它们共用同一个模式字段）。"""
+    keys = set(k for k, _ in (volts or []))
+    for a, b in VOLT_GROUPS:
+        if a in keys and b in keys:
+            raise ProfileError(
+                T("--%s 和 --%s 不能同时给：两者共用同一个模式字段 %s")
+                % (a, b, "Setup+0x18B" if a.startswith("vcore") else "Setup+0x196"))
+    for key, _ in (modes or []):
+        hit = [k for k in keys if k.startswith(key + "-")]
+        if hit:
+            raise ProfileError(
+                T("--%s 会隐含切模式（Offset/Fixed），别再加 --%s-mode；"
+                  "要只切模式就别给电压值") % (hit[0], key))
+
+
+def _report_and_write(p: Profile, args, changes, extra_warns=None):
+    warns = board_warnings(p) + list(extra_warns or [])
 
     print()
     if warns:
         print(format_warnings(warns))
         print()
 
-    print(bold(T("将要改动:")))
+    print(T("将要改动:"))
     for off, size, old, val in changes:
         print("  Setup+0x%03X  %-44s %s → %s" % (
-            off, p.describe_field(off), _fmt_value(off, old), _fmt_value(off, val)))
+            off, p.describe_field(off),
+            _fmt_field(off, size, old), _fmt_field(off, size, val)))
     print()
 
     if args.dry_run:
         _dry_run_diff(changes, p)
         print()
-        print(yellow(T("--dry-run：仅预览，未写出任何文件（以上为将会发生的改动）。")))
+        print(T("--dry-run：仅预览，未写出任何文件（以上为将会发生的改动）。"))
         return None
 
     out = args.output
@@ -1146,31 +1452,36 @@ def _report_and_write(p: Profile, args, changes):
     if len(chk.data) != len(p._orig):
         ok = False
         msgs.append(T("文件长度变了（%d → %d）") % (len(p._orig), len(chk.data)))
-    expect = {p.setup_off + off: val for off, size, old, val in changes}
+    # 自检按**字节**展开：多字节字段（0x18C/0x194/0x197/0x19B）要逐字节对
+    expect = {}
+    for off, size, old, val in changes:
+        for k in range(size):
+            expect[p.setup_off + off + k] = (val >> (8 * k)) & 0xFF
     for i, o, n in full:
         if expect.get(i) != n:
             ok = False
             msgs.append(T("偏移 0x%X 变成 %02X，预期 %s") % (i, n, expect.get(i)))
-    got = {(i - p.setup_off): n for i, o, n in full}
     for off, size, old, val in changes:
-        if got.get(off) != val:
+        got = int.from_bytes(chk.data[p.setup_off + off:
+                                      p.setup_off + off + size], "little")
+        if got != val:
             ok = False
             msgs.append(T("Setup+0x%03X 未生效") % off)
 
-    print("%s %s" % (bold(T("已写出:")), os.path.abspath(out)))
+    print("%s %s" % (T("已写出:"), os.path.abspath(out)))
     print(T("%s %d 字节（与源文件%s）") % (
-        bold(T("大小:")), len(buf), green(T("一致")) if len(buf) == len(p._orig) else red(T("不一致"))))
+        T("大小:"), len(buf), T("一致") if len(buf) == len(p._orig) else T("不一致")))
     print()
     _print_diff(full, p)
     print()
     if ok:
-        print(green(T("✔ 自检通过：长度一致，且只有上述字节被改动")))
+        print(T("✔ 自检通过：长度一致，且只有上述字节被改动"))
     else:
-        print(red(T("✘ 自检失败:")))
+        print(T("✘ 自检失败:"))
         for m in msgs:
             print("   - " + m)
     print()
-    print(yellow(T("下一步:")))
+    print(T("下一步:"))
     print(T("  1) 把 %s 拷到 FAT32 U 盘根目录") % os.path.basename(out))
     print(T("  2) 进 BIOS → Load User Default from USB flash drive → 选它"))
     print(T("  3) F10 保存退出 → 重启"))
@@ -1180,22 +1491,26 @@ def _report_and_write(p: Profile, args, changes):
 
 def _print_diff(full, p):
     """打印 [文件偏移, 旧, 新] 列表（写出后 / 预览共用）。"""
-    print(bold(T("字节级 diff (%d 处):") % len(full)))
+    print(T("字节级 diff (%d 处):") % len(full))
     for i, o, n in full:
         so = i - p.setup_off
         tag = "  Setup+0x%03X" % so if 0 <= so < p.setup_size else ""
         print(T("  文件 0x%06X  %02X → %02X%s  %s") % (
-            i, o, n, tag, cyan(p.describe_field(so)) if tag else ""))
+            i, o, n, tag, p.describe_byte(so) if tag else ""))
 
 
 def _dry_run_diff(changes, p):
-    """dry-run 预览：直接列出「会改哪几个文件字节」。"""
-    full = [(p.setup_off + off, old, val) for off, size, old, val in changes]
-    print(bold(T("将改动的文件字节 (%d 处，仅预览):") % len(full)))
+    """dry-run 预览：直接列出「会改哪几个文件字节」（多字节字段按字节展开）。"""
+    full = []
+    for off, size, old, val in changes:
+        for k in range(size):
+            full.append((p.setup_off + off + k,
+                         (old >> (8 * k)) & 0xFF, (val >> (8 * k)) & 0xFF))
+    print(T("将改动的文件字节 (%d 处，仅预览):") % len(full))
     for i, o, n in full:
         so = i - p.setup_off
         print(T("  文件 0x%06X  %02X → %02X  Setup+0x%03X  %s") % (
-            i, o, n, so, cyan(p.describe_field(so))))
+            i, o, n, so, p.describe_byte(so)))
 
 
 def cmd_dump(args):
@@ -1263,6 +1578,7 @@ def build_parser():
                "  asrock_profile info pbo2-test\n"
                "  asrock_profile set  pbo2-test --llc 3\n"
                "  asrock_profile set  pbo2-test --soc-llc 5 -o soc5\n"
+               "  asrock_profile set  pbo2-test --vcore-offset 25 -o voff25\n"
                "  asrock_profile set  pbo2-test --byte 0x1B1=1 --dry-run\n"
                "  asrock_profile detect r5.bin --baseline r4.bin\n"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1277,9 +1593,12 @@ def build_parser():
         sp.add_argument("file", help=T("ASRock 配置档案（BIOS 导出到 U 盘的那个文件）"))
         sp.add_argument("--setup-offset", type=lambda s: int(s, 0), default=None,
                         metavar="N",
-                        help=T("手工指定 Setup 变量在文件里的偏移（默认自动探测）"))
+                        help=T("手工指定 Setup 变量**数据起点**的文件偏移（默认自动探测）。"
+                               "老写法（给长度前缀位置）会被识别出来并自动 +4"))
         sp.add_argument("--setup-size", type=lambda s: int(s, 0), default=None,
-                        metavar="N", help=T("手工指定 Setup 变量大小（默认自动探测）"))
+                        metavar="N",
+                        help=T("手工指定 Setup 变量大小（默认读 4 字节长度前缀）。"
+                               "单独给会覆盖自动探测得到的尺寸"))
 
     sub = ap.add_subparsers(dest="cmd")
 
@@ -1297,9 +1616,28 @@ def build_parser():
     p = sub.add_parser("set", help=T("修改字段并写出新档案"))
     add_common(p)
     p.add_argument("--llc", type=int, metavar="0-5",
-                   help=T("CPU Load-Line Calibration（Setup+0x190），0=Auto 1..5=Level"))
+                   help=T("CPU Load-Line Calibration（Setup+0x190），0=Auto 1..5=Level"
+                            "（数字越小防掉压越强：1 最强 / 5 最弱）"))
     p.add_argument("--soc-llc", type=int, metavar="0-5",
-                   help=T("VDDCR_SOC Load-Line Calibration（Setup+0x191）"))
+                   help=T("VDDCR_SOC Load-Line Calibration（Setup+0x191），0=Auto 1..5=Level"
+                            "（数字越小防掉压越强：1 最强 / 5 最弱）"))
+    p.add_argument("--vcore-offset", metavar="mV",
+                   help=T("CPU Vcore 偏移（Setup+0x194，有符号 16 位）：-100..+300 mV，"
+                            "步进 6.25 mV。会顺带把 Setup+0x18B 切成 Offset Mode。"
+                            "也接受 1.35V 这种写法"))
+    p.add_argument("--vcore-fixed", metavar="mV",
+                   help=T("CPU Vcore 固定电压（Setup+0x18C）：0..2500 mV（上限按 IFR，"
+                            "实用别过 1550）。会顺带把 Setup+0x18B 切成 Fixed Mode"))
+    p.add_argument("--soc-offset", metavar="mV",
+                   help=T("VDDCR_SOC 偏移（Setup+0x19B，无符号）：0..+300 mV。"
+                            "会顺带把 Setup+0x196 切成 Offset Mode"))
+    p.add_argument("--soc-fixed", metavar="mV",
+                   help=T("VDDCR_SOC 固定电压（Setup+0x197）：0..2500 mV（实用别过 1300）。"
+                            "会顺带把 Setup+0x196 切成 Fixed Mode"))
+    p.add_argument("--vcore-mode", choices=("auto", "offset", "fixed"),
+                   help=T("只切 CPU 供电模式（Setup+0x18B），不动数值"))
+    p.add_argument("--soc-mode", choices=("auto", "offset", "fixed"),
+                   help=T("只切 VDDCR_SOC 模式（Setup+0x196），不动数值"))
     p.add_argument("--byte", action="append", metavar="OFF=VAL",
                    help=T("任意字节，可重复。OFF 支持别名或十六进制（如 0x1B1=1）"))
     p.add_argument("-o", "--output", metavar="FILE",
@@ -1401,11 +1739,12 @@ def _pause():
 # 只要程序"跑完就退"，用户什么都看不到 —— 无论打的是帮助还是错误信息。
 # 交互模式的价值就是**让窗口留在那里，等用户操作完再关**。
 
-#: 交互模式里可改的字段菜单（编号 → (别名, 说明)）
-MENU_ITEMS = [
-    ("cpu-llc", "CPU Load-Line Calibration（防掉压，0=Auto 1..5=Level）"),
-    ("soc-llc", "VDDCR_SOC Load-Line Calibration（0=Auto 1..5=Level）"),
-]
+#: 交互模式里可改的字段菜单（编号 → 字段别名）
+#:
+#: ⚠ 说明文案**不能放这里**：模块级常量在 import 时就求值了，语言一换翻不回来。
+#:   历史上这两条就是这么漏译的 —— 英文模式下菜单 1/2 项还是中文。
+#:   现在文案写在打印处并包 T()（同 unknown_board_hint 的处理）。
+MENU_ITEMS = ["cpu-llc", "soc-llc"]
 
 
 def _find_profiles(start=None):
@@ -1449,7 +1788,7 @@ def _ask(prompt):
 def _show_fields(p: Profile, path=None):
     """列出偏移表：每个已知字段的偏移、名称、当前值。"""
     print()
-    print(cyan(T("── 当前偏移表 ──")))
+    print(T("── 当前偏移表 ──"))
     print("  %-10s %-38s %s" % (T("偏移"), T("字段"), T("当前值")))
     print("  " + "-" * 66)
     for off, size, kind, name in KNOWN_FIELDS:
@@ -1459,22 +1798,23 @@ def _show_fields(p: Profile, path=None):
             v = p.get_field(off, size)
         except ProfileError:
             continue
-        val = _fmt_value(off, v) if size == 1 else str(v)
-        if kind == "llc":
-            val = "%s (%s)" % (val, LLC_OPTIONS.get(v, "?"))
+        # ⚠ 别在这里再拼一次 LLC 档位名：_fmt_value() 对 0x190/0x191 已经
+        #   返回 "3 (Level 3)"，再加就变成 "3 (Level 3) (Level 3)"（实测踩过）。
+        val = _fmt_field(off, size, v)
         print("  0x%03X     %-38s %s" % (off, name[:38], val))
     print("  " + "-" * 66)
-    print(T("  Setup 变量：%d 字节 @ 文件偏移 0x%X"
-            % (p.setup_size, p.setup_off)))
+    print(T("  Setup 变量：%d 字节 @ 文件偏移 0x%X")
+          % (p.setup_size, p.setup_off))
+    print("  " + T("数字越小防掉压越强：1 最强 / 5 最弱；0 = Auto 不启用"))
 
 
 def _show_warnings(p: Profile):
     warns = board_warnings(p)
     if not warns:
-        print(green(T("[OK] 板型 / BIOS 版本 / 字段自检 全部通过")))
+        print(T("[OK] 板型 / BIOS 版本 / 字段自检 全部通过"))
         return
     for lv, msg in warns:
-        tag = yellow(T("[警告]")) if lv == WARN else red(T("[错误]"))
+        tag = T("[警告]") if lv == WARN else T("[错误]")
         print("%s %s" % (tag, msg.replace("\n", "\n         ")))
 
 
@@ -1489,9 +1829,9 @@ def run_interactive(initial=None):
     if not path:
         # ---- 第一步：选档案 ----
         print()
-        print(cyan("=" * 68))
-        print(cyan(T("  asrock_profile —— ASRock BIOS 配置档案编辑器")))
-        print(cyan("=" * 68))
+        print("=" * 68)
+        print(T("  asrock_profile —— ASRock BIOS 配置档案编辑器"))
+        print("=" * 68)
         cands = _find_profiles()
         if cands:
             print()
@@ -1503,7 +1843,7 @@ def run_interactive(initial=None):
                     sz = 0
                 print("  %2d) %-58s %d B" % (i, c, sz))
             if len(cands) > 12:
-                print(T("      …… 还有 %d 个，输入 s 重新扫描" % (len(cands) - 12)))
+                print(T("      …… 还有 %d 个，输入 s 重新扫描") % (len(cands) - 12))
         else:
             print(T("没自动找到档案。可以把文件拖到这个窗口里，或直接粘贴路径。"))
 
@@ -1524,7 +1864,7 @@ def run_interactive(initial=None):
                 if 1 <= n <= len(cands):
                     path = cands[n - 1]
                     break
-                print(red(T("编号超出范围")))
+                print(T("编号超出范围"))
                 continue
             path = ans
             break
@@ -1533,17 +1873,17 @@ def run_interactive(initial=None):
     try:
         p = load(path)
     except ProfileError as e:
-        print(red(T("打不开这个档案: %s") % e))
+        print(T("打不开这个档案: %s") % e)
         return 1
     except FileNotFoundError:
-        print(red(T("找不到文件: %s") % path))
+        print(T("找不到文件: %s") % path)
         return 1
     except OSError as e:
-        print(red(T("读取失败: %s") % e))
+        print(T("读取失败: %s") % e)
         return 1
 
     print()
-    print(green(T("已载入: %s") % os.path.abspath(path)))
+    print(T("已载入: %s") % os.path.abspath(path))
     _show_warnings(p)
 
     # ---- 第三步：菜单循环 ----
@@ -1551,23 +1891,23 @@ def run_interactive(initial=None):
     while True:
         _show_fields(p, path)
         print()
-        print(cyan(T("── 操作 ──")))
-        print("  1) %s" % MENU_ITEMS[0][1])
-        print("  2) %s" % MENU_ITEMS[1][1])
+        print(T("── 操作 ──"))
+        print("  1) %s" % T("CPU Load-Line Calibration（防掉压，0=Auto 1..5=Level）"))
+        print("  2) %s" % T("VDDCR_SOC Load-Line Calibration（0=Auto 1..5=Level）"))
         print("  3) %s" % T("改任意字节（偏移 + 新值）"))
         print("  4) %s" % T("取消所有待写入的改动"))
         print("  5) %s" % T("写出到新文件（不覆盖原档案）"))
         print("  6) %s" % T("覆盖原档案（危险）"))
         print("  0) %s" % T("退出"))
         if pending:
-            print(yellow(T("待写入 %d 处: %s")
+            print(T("待写入 %d 处: %s")
                          % (len(pending),
-                            " ".join("0x%X=%02X" % (o, v) for o, v in pending))))
+                            " ".join("0x%X=%02X" % (o, v) for o, v in pending)))
 
         ans = _ask("\n" + T("选操作编号: ") )
         if ans is None or ans in ("0", "q", "Q", "quit", "exit", "退出"):
             if pending:
-                a = _ask(yellow(T("还有 %d 处改动没写出，确定退出？(y/N) " % len(pending))))
+                a = _ask(T("还有 %d 处改动没写出，确定退出？(y/N) ") % len(pending))
                 if not a or a.lower() not in ("y", "yes"):
                     continue
             print(T("再见。"))
@@ -1576,11 +1916,12 @@ def run_interactive(initial=None):
         try:
             if ans in ("1", "2"):
                 idx = int(ans) - 1
-                spec = MENU_ITEMS[idx][0]
+                spec = MENU_ITEMS[idx]
                 off = ALIASES[spec]
                 print("  " + T("当前值: %s") % _fmt_value(off, p.get_field(off, 1)))
                 for v, label in sorted(LLC_OPTIONS.items()):
                     print("     %d = %s" % (v, label))
+                print("     " + T("数字越小防掉压越强：1 最强 / 5 最弱；0 = Auto 不启用"))
                 raw = _ask(T("要设成几级 (0-5): "))
                 if not raw:
                     continue
@@ -1588,8 +1929,8 @@ def run_interactive(initial=None):
                 _check_llc(val)
                 pending = [x for x in pending if x[0] != off]
                 pending.append((off, val))
-                print(green(T("已加入待写入: Setup+0x%03X = %d (%s)")
-                            % (off, val, LLC_OPTIONS[val])))
+                print(T("已加入待写入: Setup+0x%03X = %d (%s)")
+                            % (off, val, LLC_OPTIONS[val]))
 
             elif ans == "3":
                 raw = _ask(T("偏移（0x1B1 或别名）: "))
@@ -1605,8 +1946,8 @@ def run_interactive(initial=None):
                     raise ProfileError(T("字节值必须在 0..255（给的是 %d）") % val)
                 pending = [x for x in pending if x[0] != off]
                 pending.append((off, val))
-                print(green(T("已加入待写入: Setup+0x%03X %s = %d")
-                            % (off, p.describe_field(off), val)))
+                print(T("已加入待写入: Setup+0x%03X %s = %d")
+                            % (off, p.describe_field(off), val))
 
             elif ans == "4":
                 pending = []
@@ -1614,11 +1955,11 @@ def run_interactive(initial=None):
 
             elif ans in ("5", "6"):
                 if not pending:
-                    print(red(T("没有待写入的改动。")))
+                    print(T("没有待写入的改动。"))
                     continue
                 inplace = (ans == "6")
                 if inplace:
-                    b = _ask(red(T("确定覆盖原档案？输入 YES 确认: ")))
+                    b = _ask(T("确定覆盖原档案？输入 YES 确认: "))
                     if b != "YES":
                         print(T("已取消。"))
                         continue
@@ -1634,31 +1975,27 @@ def run_interactive(initial=None):
                     prof = load(path)
                     plan = build_plan(prof, raw_bytes=list(pending))
                     diffs = apply_plan(prof, plan, quiet=True)
-                    set_color(False)
-                    try:
-                        out = _report_and_write(prof, args, diffs)
-                    finally:
-                        set_color(sys.stdout.isatty())
+                    out = _report_and_write(prof, args, diffs)
                 except (ProfileError, OSError) as e:
-                    print(red(T("写出失败: %s") % e))
+                    print(T("写出失败: %s") % e)
                     continue
                 if not diffs:
-                    print(yellow(T("指定的值与当前值相同，无需写出。")))
+                    print(T("指定的值与当前值相同，无需写出。"))
                     continue
                 # 写完重新载入，界面同步到新状态
                 path = out
                 p = load(path)
                 pending = []
-                print(green(T("界面已切换到新档案: %s") % os.path.abspath(path)))
+                print(T("界面已切换到新档案: %s") % os.path.abspath(path))
             else:
-                print(yellow(T("没有这个选项。")))
+                print(T("没有这个选项。"))
 
         except ValueError as e:
-            print(red(T("输入不是数字: %s") % e))
+            print(T("输入不是数字: %s") % e)
         except ProfileError as e:
-            print(red(T("操作失败: %s") % e))
+            print(T("操作失败: %s") % e)
         except OSError as e:
-            print(red(T("文件操作失败: %s") % e))
+            print(T("文件操作失败: %s") % e)
 
 
 def main(argv=None):
@@ -1667,6 +2004,7 @@ def main(argv=None):
     # 先定语言再建 parser：argparse 的 help 是**建 parser 时**取译文的，
     # 顺序反了的话 -h 永远显示中文。
     argv = _apply_lang(argv)
+    argv = _join_negative_values(argv)
     encoding_hint()
 
     # 把档案直接拖到 exe 上（argv[0] 是存在的文件路径、且不是子命令）
@@ -1690,14 +2028,14 @@ def main(argv=None):
     try:
         return args.func(args)
     except ProfileError as e:
-        print(red(T("错误: ")) + str(e), file=sys.stderr)
+        print(T("错误: ") + str(e), file=sys.stderr)
         return 1
     except FileNotFoundError as e:
-        print(red(T("错误: ")) + T("找不到文件 %s") % e.filename, file=sys.stderr)
+        print(T("错误: ") + T("找不到文件 %s") % e.filename, file=sys.stderr)
         return 1
     except OSError as e:
         # 权限不足 / 目标是目录 / 磁盘满 / 文件被别的进程占用 —— Windows 与 POSIX 都会碰到
-        print(red(T("错误: ")) + "%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        print(T("错误: ") + "%s: %s" % (type(e).__name__, e), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         _pause()
@@ -1720,6 +2058,8 @@ EN = {
     '\n已导出 Setup 原始数据 → %s': '\nExported raw Setup data → %s',
     # 没有任何改动。
     '\n没有任何改动。': '\nNo changes.',
+    # …… 还有 %d 个，输入 s 重新扫描
+    '      …… 还有 %d 个，输入 s 重新扫描': '      ... %d more; type s to rescan',
     # ← ⚠ 未收录的版本
     '   ← ⚠ 未收录的版本': '   ← ⚠ version not in the known list',
     # ⚠ 单张镜像属**推断**（证据充分但非证明）。想 100%
@@ -1738,6 +2078,8 @@ EN = {
     '  2) 进 BIOS → Load User Default from USB flash drive → 选它': '  2) Enter BIOS → Load User Default from USB flash drive → pick it',
     # 3) F10 保存退出 → 重启
     '  3) F10 保存退出 → 重启': '  3) F10 to save and exit → reboot',
+    # Setup 变量：%d 字节 @ 文件偏移 0x%X
+    '  Setup 变量：%d 字节 @ 文件偏移 0x%X': '  Setup variable: %d bytes @ file offset 0x%X',
     # asrock_profile —— ASRock BIOS 
     '  asrock_profile —— ASRock BIOS 配置档案编辑器': '  asrock_profile - ASRock BIOS profile editor',
     # ← 活跃链
@@ -1782,6 +2124,10 @@ EN = {
     '**不一致 ✘**': '**MISMATCH ✘**',
     # **不符合**，这条链可能不是真 Setup 副本 ✘
     '**不符合**，这条链可能不是真 Setup 副本 ✘': '**does NOT match**, this chain may not be a real Setup copy ✘',
+    # --byte 的值不是数字：%s（应为 0..255）
+    '--byte 的值不是数字：%s（应为 0..255）': '--byte value is not a number: %s (expected 0..255)',
+    # --byte 的格式是 OFF=VAL（如 0x1B1=1）
+    "--byte 的格式是 OFF=VAL（如 0x1B1=1），这一项缺少 '='：%s": "--byte takes OFF=VAL (e.g. 0x1B1=1); this one is missing '=': %s",
     # --dry-run：仅预览，未写出任何文件（以上为将会发生的
     '--dry-run：仅预览，未写出任何文件（以上为将会发生的改动）。': '--dry-run: preview only, nothing was written (the above is what would happen).',
     # === Setup 副本定位（内容特征串全片扫描） ===
@@ -1805,7 +2151,9 @@ EN = {
     # BIOS 版本未收录：档案版本是 %r，已实测的是 %s。
     'BIOS 版本未收录：档案版本是 %r，已实测的是 %s。\n    同板型换版本通常兼容，但 Setup 变量布局有变动的可能，改前请核对字段值是否合理。': 'BIOS version not in the known list: the profile says %r, tested: %s.\n    A different version of the same board is usually compatible, but the Setup variable layout may have moved — check the field values first.',
     # CPU Load-Line Calibration（Setu
-    'CPU Load-Line Calibration（Setup+0x190），0=Auto 1..5=Level': 'CPU Load-Line Calibration (Setup+0x190), 0=Auto 1..5=Level',
+    'CPU Load-Line Calibration（Setup+0x190），0=Auto 1..5=Level（数字越小防掉压越强：1 最强 / 5 最弱）': 'CPU Load-Line Calibration (Setup+0x190), 0=Auto 1..5=Level (lower number = stronger LLC: 1 strongest / 5 weakest)',
+    # CPU Load-Line Calibration（防掉压，
+    'CPU Load-Line Calibration（防掉压，0=Auto 1..5=Level）': 'CPU Load-Line Calibration (anti-droop, 0=Auto 1..5=Level)',
     # Load-Line 等级只能是 0..5（0=Auto），给
     'Load-Line 等级只能是 0..5（0=Auto），给的是 %d': 'Load-Line level must be 0..5 (0=Auto), got %d',
     # Setup 原始数据（%d 字节）→ %s
@@ -1821,7 +2169,9 @@ EN = {
     # Setup+0x%03X 未生效
     'Setup+0x%03X 未生效': 'Setup+0x%03X did not take effect',
     # VDDCR_SOC Load-Line Calibratio
-    'VDDCR_SOC Load-Line Calibration（Setup+0x191）': 'VDDCR_SOC Load-Line Calibration (Setup+0x191)',
+    'VDDCR_SOC Load-Line Calibration（0=Auto 1..5=Level）': 'VDDCR_SOC Load-Line Calibration (0=Auto 1..5=Level)',
+    # VDDCR_SOC Load-Line Calibratio
+    'VDDCR_SOC Load-Line Calibration（Setup+0x191），0=Auto 1..5=Level（数字越小防掉压越强：1 最强 / 5 最弱）': 'VDDCR_SOC Load-Line Calibration (Setup+0x191), 0=Auto 1..5=Level (lower number = stronger LLC: 1 strongest / 5 weakest)',
     # [OK] 板型 / BIOS 版本 / 字段自检 全部通过
     '[OK] 板型 / BIOS 版本 / 字段自检 全部通过': '[OK] board / BIOS version / field self-check all passed',
     # [版型警告]
@@ -1948,10 +2298,18 @@ EN = {
     '当前值: %s': 'Current: %s',
     # 待写入 %d 处: %s
     '待写入 %d 处: %s': '%d pending change(s): %s',
-    # 手工指定 Setup 变量在文件里的偏移（默认自动探测）
-    '手工指定 Setup 变量在文件里的偏移（默认自动探测）': 'Set the Setup variable offset manually (auto-detected by default)',
-    # 手工指定 Setup 变量大小（默认自动探测）
-    '手工指定 Setup 变量大小（默认自动探测）': 'Set the Setup variable size manually (auto-detected by default)',
+    # 手工指定 Setup 变量**数据起点**的文件偏移（默认自动探测）
+    '手工指定 Setup 变量**数据起点**的文件偏移（默认自动探测）。老写法（给长度前缀位置）会被识别出来并自动 +4': 'Manually set the file offset of the Setup payload **start** (auto-detected by default). The old habit (passing the length-prefix position) is recognised and +4 is applied automatically',
+    # 手工指定 Setup 变量大小（默认读 4 字节长度前缀）
+    '手工指定 Setup 变量大小（默认读 4 字节长度前缀）。单独给会覆盖自动探测得到的尺寸': 'Manually set the Setup variable size (read from the 4-byte length prefix by default). Given alone, it overrides the auto-detected size',
+    # [参数警告]
+    '[参数警告]': '[option warning]',
+    '手动给的是**长度前缀位置**（0x%X），已 +4 → 数据起点 0x%X': 'You passed the **length-prefix position** (0x%X); added 4 → payload starts at 0x%X',
+    '手动指定的偏移对不上长度前缀：0x%X 处的 u32 是 %s，与 --setup-size 0x%X 不符。\n    已按「数据起点」解释；若这不是你要的位置，请核对 --setup-offset / --setup-size。': 'The manual offset does not match the length prefix: the u32 at 0x%X is %s, but --setup-size says 0x%X.\n    Interpreted as the payload start; double-check --setup-offset / --setup-size if that is not what you meant.',
+    '无法从偏移 0x%X 推出 Setup 变量长度：那里既不是有效的长度前缀，也不是合法的数据起点。\n  请同时用 --setup-offset 和 --setup-size 指定。': 'Cannot infer the Setup size from offset 0x%X: it is neither a valid length prefix nor a valid payload start.\n  Pass --setup-offset and --setup-size together.',
+    '读不到': 'unreadable',
+    '已按你给的 --setup-size 0x%X 覆盖自动探测得到的 0x%X': 'Using your --setup-size 0x%X instead of the auto-detected 0x%X',
+    '字段自检无法进行：Setup+0x1A8 读出 0 mV，而 DRAM 电压不可能是 0。\n    这说明 Setup 偏移指错了位置（或偏移表与这个档案不匹配）—— **请不要继续改写**。': 'Self-check is impossible: Setup+0x1A8 reads 0 mV and DRAM voltage cannot be 0.\n    This means the Setup offset points at the wrong place (or the offset table does not match this profile) — **do not write anything**.',
     # 打不开这个档案: %s
     '打不开这个档案: %s': 'Cannot open that profile: %s',
     # 找不到文件 %s
@@ -1970,6 +2328,8 @@ EN = {
     '操作失败: %s': 'Action failed: %s',
     # 改任意字节（偏移 + 新值）
     '改任意字节（偏移 + 新值）': 'Change an arbitrary byte (offset + value)',
+    # 数字越小防掉压越强：1 最强 / 5 最弱；0 = Auto
+    '数字越小防掉压越强：1 最强 / 5 最弱；0 = Auto 不启用': 'Lower number = stronger LLC: 1 strongest / 5 weakest; 0 = Auto (off)',
     # 整片 SPI 镜像（AFU 备份的 .bin）或 U 盘配置
     '整片 SPI 镜像（AFU 备份的 .bin）或 U 盘配置档案': 'Full SPI image (a .bin backed up by AFU) or a USB config profile',
     # 文件: %s
@@ -2017,7 +2377,7 @@ EN = {
     # 没有待写入的改动。
     '没有待写入的改动。': 'Nothing pending.',
     # 没有指定要改什么。用 --llc / --soc-llc /
-    '没有指定要改什么。用 --llc / --soc-llc / --byte，或 -h 看帮助': 'Nothing to change. Use --llc / --soc-llc / --byte, or -h for help',
+    '没有指定要改什么。用 --llc / --soc-llc / --byte / --vcore-offset / --vcore-fixed / --soc-offset / --soc-fixed / --vcore-mode / --soc-mode，或 -h 看帮助': 'Nothing to change. Use --llc / --soc-llc / --byte / --vcore-offset / --vcore-fixed / --soc-offset / --soc-fixed / --vcore-mode / --soc-mode, or -h for help',
     # 没有这个选项。
     '没有这个选项。': 'No such option.',
     # 没自动找到档案。可以把文件拖到这个窗口里，或直接粘贴路径。
@@ -2035,7 +2395,7 @@ EN = {
     # 确定覆盖原档案？输入 YES 确认:
     '确定覆盖原档案？输入 YES 确认: ': 'Really overwrite the source? Type YES: ',
     # 示例:
-    '示例:\n  asrock_profile                              # 显示这份帮助\n  asrock_profile info pbo2-test\n  asrock_profile set  pbo2-test --llc 3\n  asrock_profile set  pbo2-test --soc-llc 5 -o soc5\n  asrock_profile set  pbo2-test --byte 0x1B1=1 --dry-run\n  asrock_profile detect r5.bin --baseline r4.bin\n': 'Examples:\n  asrock_profile                              # show this help\n  asrock_profile info pbo2-test\n  asrock_profile set  pbo2-test --llc 3\n  asrock_profile set  pbo2-test --soc-llc 5 -o soc5\n  asrock_profile set  pbo2-test --byte 0x1B1=1 --dry-run\n  asrock_profile detect r5.bin --baseline r4.bin\n',
+    '示例:\n  asrock_profile                              # 显示这份帮助\n  asrock_profile info pbo2-test\n  asrock_profile set  pbo2-test --llc 3\n  asrock_profile set  pbo2-test --soc-llc 5 -o soc5\n  asrock_profile set  pbo2-test --vcore-offset 25 -o voff25\n  asrock_profile set  pbo2-test --byte 0x1B1=1 --dry-run\n  asrock_profile detect r5.bin --baseline r4.bin\n': 'Examples:\n  asrock_profile                              # show this help\n  asrock_profile info pbo2-test\n  asrock_profile set  pbo2-test --llc 3\n  asrock_profile set  pbo2-test --soc-llc 5 -o soc5\n  asrock_profile set  pbo2-test --vcore-offset 25 -o voff25\n  asrock_profile set  pbo2-test --byte 0x1B1=1 --dry-run\n  asrock_profile detect r5.bin --baseline r4.bin\n',
     # 符合 DDR4 的 2:1 关系 ✔
     '符合 DDR4 的 2:1 关系 ✔': 'matches the DDR4 2:1 ratio ✔',
     # 类型: U 盘配置档案（板型 %r / BIOS %r）
@@ -2072,6 +2432,8 @@ EN = {
     '输出文件（默认 <输入>.mod）': 'Output file (default <input>.mod)',
     # 输出路径与输入相同。要覆盖原文件请显式加 --inplace
     '输出路径与输入相同。要覆盖原文件请显式加 --inplace（建议先备份）': 'Output path equals the input path. To overwrite in place, pass --inplace explicitly (back up first)',
+    # 还有 %d 处改动没写出，确定退出？(y/N)
+    '还有 %d 处改动没写出，确定退出？(y/N) ': '%d unsaved change(s); really quit? (y/N) ',
     # 退出
     '退出': 'Exit',
     # 选操作编号:
@@ -2098,6 +2460,39 @@ EN = {
     '（用 DRAM Voltage 与 VTT_DDR 的 2:1 关系判断偏移表是否还对得上）。': '(using the DRAM Voltage vs VTT_DDR 2:1 ratio to tell whether the offset table still lines up).',
     # ：尺寸不是常见的 0x280，请用 info 核对字段值是否
     '：尺寸不是常见的 0x280，请用 info 核对字段值是否合理': ': size is not the usual 0x280 — check the field values with `info`',
+    # ---- 电压 / 偏移选项（1.5.0 新增）----
+    # %s 需要一个电压数（如 25 / -50 / 25.5 / 1.35V），给的是 %r
+    '%s 需要一个电压数（如 25 / -50 / 25.5 / 1.35V），给的是 %r': '%s needs a voltage (e.g. 25 / -50 / 25.5 / 1.35V), got %r',
+    # %s 的分辨率是 0.01 mV，%r 换算不成整数（%g）
+    '%s 的分辨率是 0.01 mV，%r 换算不成整数（%g）': '%s resolves to 0.01 mV; %r does not land on a whole step (%g)',
+    # %s 超出字段范围：%s .. %s（给的是 %s）
+    '%s 超出字段范围：%s .. %s（给的是 %s）': '%s is outside the field range: %s .. %s (got %s)',
+    # %s = %s 超过常规安全上限 %s（仍然会写进去，后果自负）
+    '%s = %s 超过常规安全上限 %s（仍然会写进去，后果自负）': '%s = %s exceeds the usual safe ceiling %s (it will still be written — your call)',
+    # --%s 和 --%s 不能同时给：两者共用同一个模式字段 %s
+    '--%s 和 --%s 不能同时给：两者共用同一个模式字段 %s': '--%s and --%s cannot be combined: they share the same mode field %s',
+    # --%s 会隐含切模式（Offset/Fixed），别再加 --%s-mode；要只切模式就别给电压值
+    '--%s 会隐含切模式（Offset/Fixed），别再加 --%s-mode；要只切模式就别给电压值': '--%s already implies switching the mode (Offset/Fixed), so drop --%s-mode',
+    # 偏移 0x%X（%d 字节）超出 Setup 变量范围 [0, 0x%X)
+    '偏移 0x%X（%d 字节）超出 Setup 变量范围 [0, 0x%X)': 'Offset 0x%X (%d bytes) is outside the Setup variable [0, 0x%X)',
+    # 值必须在 0..%d（Setup+0x%03X 给的是 %d）
+    '值必须在 0..%d（Setup+0x%03X 给的是 %d）': 'Value must be 0..%d (Setup+0x%03X was given %d)',
+    # CPU Vcore 偏移（…）
+    'CPU Vcore 偏移（Setup+0x194，有符号 16 位）：-100..+300 mV，步进 6.25 mV。会顺带把 Setup+0x18B 切成 Offset Mode。也接受 1.35V 这种写法': 'CPU Vcore offset (Setup+0x194, signed 16-bit): -100..+300 mV in 6.25 mV steps. Also switches Setup+0x18B to Offset Mode. A value like 1.35V works too',
+    # CPU Vcore 固定电压（…）
+    'CPU Vcore 固定电压（Setup+0x18C）：0..2500 mV（上限按 IFR，实用别过 1550）。会顺带把 Setup+0x18B 切成 Fixed Mode': 'CPU Vcore fixed voltage (Setup+0x18C): 0..2500 mV (IFR ceiling; stay under 1550 in practice). Also switches Setup+0x18B to Fixed Mode',
+    # VDDCR_SOC 偏移（…）
+    'VDDCR_SOC 偏移（Setup+0x19B，无符号）：0..+300 mV。会顺带把 Setup+0x196 切成 Offset Mode': 'VDDCR_SOC offset (Setup+0x19B, unsigned): 0..+300 mV. Also switches Setup+0x196 to Offset Mode',
+    # VDDCR_SOC 固定电压（…）
+    'VDDCR_SOC 固定电压（Setup+0x197）：0..2500 mV（实用别过 1300）。会顺带把 Setup+0x196 切成 Fixed Mode': 'VDDCR_SOC fixed voltage (Setup+0x197): 0..2500 mV (stay under 1300 in practice). Also switches Setup+0x196 to Fixed Mode',
+    # 只切 CPU 供电模式（Setup+0x18B），不动数值
+    '只切 CPU 供电模式（Setup+0x18B），不动数值': 'Switch the CPU voltage mode only (Setup+0x18B), leave the values alone',
+    # 只切 VDDCR_SOC 模式（Setup+0x196），不动数值
+    '只切 VDDCR_SOC 模式（Setup+0x196），不动数值': 'Switch the VDDCR_SOC mode only (Setup+0x196), leave the values alone',
+    # [电压警告]
+    '[电压警告]': '[voltage warning]',
+    # %s 的高位字节
+    '%s 的高位字节': 'high byte of %s',
 }
 
 

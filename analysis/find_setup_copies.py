@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
 """用 Setup 变量 payload 的特征串，在 r4/r5 全片定位所有副本（不限 NVAR 大小字段）。"""
+# ⚠ 用这个脚本之前，先跑审计工具确认你的筛选条件没漏：
+#     python nvar_audit.py <镜像.bin> --baseline <基线镜像.bin>
+# 它会打出「条件筛选覆盖 2.2% (4/179) ⇒ 漏掉 97.8%」这样的结论。
+#
+# 本脚本用「内容特征串全片扫描」而不是「名字 + size 筛 NVAR 记录」，
+# 因为同一个 AMI 变量在 NVAR 库里有 150+ 个同源副本（嵌套 store / 变体名 /
+# 不同 size），只按名字筛会漏掉 98% —— 历史上据此两次得出错误结论。
+# 审计工具在 uefi-bios-ifr-patching skill 目录。
+#
 import re, struct
 
 r4 = open(r"C:/bios_work/r4.bin", 'rb').read()
