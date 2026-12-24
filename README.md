@@ -1,9 +1,11 @@
 # asrock-profile-tool
 
 给 x370 killer sli/ac 添加CPU load line calibration（防掉压）！！！
+
 编辑 ASRock BIOS 的 **U 盘用户配置档案**，用来改那些 **BIOS 菜单里没有、但固件真正会读取** 的 UEFI Setup 变量字节 —— 例如 **Load-Line Calibration（防掉压 / LLC）**。
 
 Add cpu load line calibration to x370 killer sli/ac!!!
+
 Edit ASRock BIOS **USB user-profile** files to modify UEFI Setup variable bytes that the firmware **actually reads** but the BIOS menu no longer exposes — for example **Load-Line Calibration (LLC)**.
 
 **不需要刷 BIOS、不需要编程器、不需要动签名区、不需要改 IFR，完全可逆。**
