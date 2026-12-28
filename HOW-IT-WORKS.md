@@ -1,292 +1,370 @@
 # 实现原理 / How it works
 
-> 这份文档解释**为什么这个工具能改到一个 BIOS 菜单里根本没有的设置**，以及**为什么"读回来判断当前值"这么难**。
-> 全部结论都来自对 ASRock X370 Killer SLI 10.50 的逐字节实测；标了「推断」的地方就是推断，没有实证。
+本文记录 CPU Load-Line Calibration（`Setup+0x190`）在 ASRock X370 Killer SLI 10.50 上为什么菜单里删了却还能生效、为什么免刷写改值要走 U 盘用户配置档案，以及怎样从 SPI 镜像判断当前生效值。对照母版为 X370 Gaming K4 10.50。
 
-**English abstract.** The BIOS menu entry for CPU Load-Line Calibration was removed from this board, but the
-underlying UEFI Setup variable field is still consumed by the firmware. ASRock's
-*Save/Load User Default to/from USB flash drive* feature embeds a verbatim copy of the 640-byte Setup
-variable inside a file on the USB stick, and loading it makes the **firmware itself** write that copy into
-NVRAM — bypassing both the SMM runtime variable write-lock and the Secure Flash write-time signature check.
-Detecting the *currently effective* value requires rebuilding the singly-linked chain that NVRAM copies form
-(a u24 "next" pointer in each NVAR header), because neither the majority value nor the highest-offset copy
-is correct.
+文中的证据分三种：真机实测、静态固件分析、机制推断。静态匹配不等于上机生效，推断也不冒充实测。
+
+**English summary.** CPU LLC (`Setup+0x190`) is absent from the menu IFR on Killer SLI 10.50, but the consuming backend is identical to Gaming K4 10.50. ASRock's USB user-profile loader writes the embedded 640-byte Setup variable into NVRAM through an internal firmware path, bypassing the SMM runtime `SetVariable` lock and Secure Flash ROM-signature checks. Finding the active value in a SPI image requires reconstructing the NVAR chain linked by a u24 distance pointer at `NVAR+6`; majority voting and highest file offset both fail. Single-image chain selection is a heuristic, and `--baseline` offset-set diffing (`new[-1]`) is reliable only if no NVRAM compaction occurred between reads.
 
 ---
 
-## 一、问题：菜单里没有条目，但值仍然有效
+## 1. 菜单里没有，值为什么仍然有效
 
-Killer 10.50 的 Setup 模块 IFR 里，`VarOffset 0x190`
-（`CPU Load-Line Calibration`）**一次引用都没有** —— 连"无 Prompt 的隐藏占位声明"都没有。
-从菜单里看，这个字段在这个板子上**根本不存在**。
+菜单里有没有条目，和值有没有人读，由两套不同代码决定：
 
-但把它改掉却真的生效。原因是这两件事本来就是分开的：
-
-| | 决定什么 | 在哪 |
+| 层面 | 由什么决定 | 在哪 |
 |---|---|---|
-| **菜单里有没有这一项** | Setup 模块的 **IFR**（question 声明 + VarOffset 引用） | 只在 `Setup` 这个 FFS 模块里 |
-| **值有没有人消费** | 驱动按 **VarOffset** 去读 Setup 变量 | 在 VRM / AOD / CBS 等驱动模块里 |
+| 菜单条目 | IFR 里的 question 声明、Form `Ref` 入口、`SuppressIf` / `GrayOutIf` | `Setup` 模块（GUID `899407D7-99FE-43D8-9A21-79EC328CAC21`） |
+| 值被消费 | 驱动按 VarStore GUID + 偏移读变量，或经 PCD 间接引用 | DXE / PEI / SMM 驱动模块 |
 
-**实测证据**：把 `Setup+0x190` 改成 `03` 并载入后，
-CPU LLC Level 3 **重启后依然有效** ⇒ 这个字段确实被后端消费。
+Killer 10.50 的 IFR 里，`VarOffset: 0x190` 出现次数为 0，连空 Prompt 的隐藏声明都没有。但上机把档案里 `Setup+0x190` 改成 `03`（Level 3）并通过 USB 档案载入后，重启仍保持 Level 3（真机实测）。
 
-**后端在不在 Killer 上？在。** 把 Killer 10.50 与 Gaming K4 10.50 做全模块逐字节对比：
+### 后端对比证据
 
-| 模块 | 结果 |
+Killer 10.50 与 Gaming K4 10.50 的固件模块对比：
+
+| 检查项 | 结果（静态对比） |
 |---|---|
-| 模块 GUID 集合 | 各 549 个，**差集 0/0** |
-| `IR35201Pei`（Infineon IR35201 多相 VRM 驱动） | **只差 8 字节，每处都是 −1** ⇒ 纯 TE 重定位，逻辑等价 |
-| 19 个模块 | **逐字节完全相同**（含 `AodSetupDxe`、4×`CbsSetupDxe*`、`AmdPbsSetupDxe`、`CpuPei`…） |
-| 真实内容差异 | **只有 4 个**：`GnbPei`（内存拓扑）、`NCT3933Pei`（Super I/O）、`NvramPei`（NVRAM 布局）、`Setup`（菜单） |
+| FFS 模块 GUID 集合 | 各 549 个，差集 0 / 0 |
+| 内容逐字节相同的模块 | 19 个，含 `AodSetupDxe`、4 个 `CbsSetupDxe*`、`AmdPbsSetupDxe`、`CpuPei` |
+| 有真实内容差异的模块 | 只有 4 个：`GnbPei`（内存拓扑）、`NCT3933Pei`（Super I/O）、`NvramPei`（NVRAM 布局）、`Setup`（菜单 IFR） |
+| `IR35201Pei`（IR35201 PWM 控制器驱动） | 大小均为 4,288 B（TE 体），只差 8 个字节且每处都是 −1（`BD→BC`、`CE→CD` 等），属于 TE 重定位，逻辑等价 |
+| AOD 控制链 | `AodSetupDxe`、`AodSmmZp/Rv/Ssp`、`AodDxe` 两版逐字节相同；`AodSetupDxe` 含 PCD 引用 `PcdVfrOneof_AodLLCKCtrl` |
 
-⇒ **问题从来不是"驱动被删了"，只是菜单条目没了。**
+电压数值字段的消费线索：
+
+- 在 `CbsBasePeiZP` 里扫描对 `0x18B / 0x18C / 0x190 / 0x194 / 0x196 / 0x197 / 0x19B` 这 7 个偏移的 `[reg+off]` 访存指令，Killer 与 K4 命中 7/7 且指令字节、文件偏移完全一致（例如 `0x197` 都在 `@0x028D8`，指令为 `8A 86 97 01 00 00 3A C3`），周边 4 个 256 B 窗口 0 差异。全模块 12,832 B 只有 30 处字节差，全部是 +1 的重定位字节。
+- `DramTweakerDxe` 中能扫到 `0x18B/0x194/0x196/0x197/0x19B` 的访问，且两版模块 SHA256 完全相同。
+
+disp32 字节模式扫描是弱证据：既可能命中无关缓冲区的同偏移访问，也扫不到走 PCD、SMM mailbox 或 HII 回调的间接读写。`0x190` 有上机实测背书，SOC LLC（`0x191`）在菜单里本来就能改；其余电压字段是否真正改变输出电压，还需要 SVI2 读数或万用表实测。
+
+### 电压页 Form 0x29EC 的真实门控
+
+Killer 10.50 的电压入口是 `OC Tweaker`（Form `0x29EB`）→ `Ref` QId `0xF6` → `External Voltage Settings and Load-Line Calibration`（Form `0x29EC`）。按 IFR 行 3438–3490 的缩进作用域展开后，门控如下：
+
+- 最外层包着 `SuppressIf (QId 0x255 == 1)`，为真时下面三项全部隐藏。
+- `VDDCR_SOC Load-Line Calibration`（`0x191`）在 `SuppressIf (QId 0x254 == 0)` 内，即 `0x254 != 0` 且 `0x255 != 1` 时显示。
+- `Vcore Offset Voltage`（`0x1B2`）和 `VDDCR SOC Voltage`（`0x1B1`）在 `SuppressIf (QId 0x254 == 1)` 内，即 `0x254 == 0` 且 `0x255 != 1` 时显示。
+- `0x254` 若是 `0` 和 `1` 以外的值（Size 8 bit，Max `0xFF`），两支同时显示。
+- 三项外面各有一层 `GrayOutIf (QId 0x204 == 1)`，只置灰不隐藏。
+
+`QId 0x254` 和 `0x255` 属于 VarStoreId `0x2E`，不是 `Setup`（VarStoreId `0x1`）。该 VarStore 在 IFR 行 55 的定义为：
+
+```text
+VarStore Guid: EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9, VarStoreId: 0x2E, Size: 0x59, Name: "DRAM"
+```
+
+两个字节偏移分别是 `+0x56` 和 `+0x57`（`0x255` 的隐藏 Numeric 声明在 IFR 行 7179）。
+
+这里有两个已知事实：第一，门控字节不在本工具改的 `Setup` 变量里，档案改字节动不了它们。第二，不能用"`DRAM` 变量不在 SPI NVAR 里 ⇒ `0x254` 必为 0"去推界面：实测 `DRAM` 确实不在 16 MB 的 278 条 NVAR / 123 个变量名中，也没有 `Default` 操作码，但上机页面有 7 项、SOC LLC 可改，正好对应 `0x254 == 1` 的分支。
+
+尚未查明的是这块 `DRAM` VarStore 在运行期由谁分配和写入（推测是驱动运行期创建的未持久化缓冲区，此处无实证）。它不影响 `0x190` 改值生效，因为 `0x190` 根本没有 question，不受这条菜单门控约束。
 
 ---
 
-## 二、为什么不能直接写
+## 2. 写入路径：哪些被拦，哪些能通
 
-三条常规路线，全部实测关闭：
-
-| 路线 | 拦在哪 | 实测 |
+| 路径 | 拦截机制 | 实测结果 |
 |---|---|---|
-| **AFU 刷写 / Instant Flash**（全片或 `/P` `/CAPSULE` `/N`） | **刷写期**签名校验（Secure Flash） | 全关 |
-| **运行期 `SetVariable`**（UEFI Shell / OS 下） | **SMM 全局变量写锁** | 全部 `Security Violation` |
-| **flashrom 直写 SPI**（Linux，内核直驱 FCH SPI MMIO） | 不触发 SMI，**能写** | ✅ 可用，但要有 Linux 环境 + 4KB 扇区级小心 |
+| UEFI Shell `setvar` / `dmpstore -l`，或 OS 下标准 `SetVariable` | SMM 全局变量写锁 | 全部 `Security Violation`，连新建无关变量都拒绝；BIOS 菜单内部改设置能保存 |
+| AFU 刷写（`/P` `/CAPSULE` `/N` 等）、Instant Flash | `iFlashDxe` 的 Secure Flash 签名校验 | 改区域 `#3` 内字节返回 exit 24；Instant Flash 点刷入弹校验失败并断电重启 |
+| Linux flashrom 直写 SPI（`-p internal:amd_imc_force=yes`） | 走 FCH SPI MMIO 直接写芯片，不经 UEFI 变量服务或 `iFlashDxe` | 可写。需 Linux（实测用 SystemRescue）、4 KB 扇区布局 `-l` 和全片 16 MB 备份；写错区域有变砖风险 |
+| CH341A 等外部编程器 | 物理读写 SPI 芯片 | 必定可写可恢复，作保底 |
 
-Secure Flash 的拦截点是 `0x94F078` 处的 FFS，内含 `WIN_CERTIFICATE_UEFI_GUID` + 两个
-RSA2048-SHA256 签名块；签名区域表在 `0x94FEC4`（20×0x18，17 条有效）。
-**实测**：`[3]`（`0x9700C0–0xE00000`，BIOS 主体）进校验、`[4]` 不进。
-结论是 **写入集合 == 校验集合**，不存在"可写但不被校验"的窗口；签名摘要也无法离线复现。
+前两条免硬件路径在软接口层关闭；第三条 flashrom 能通是因为它在固件之外直写芯片，不是绕过了 SMM 写锁。
+
+### Secure Flash 校验范围与盲区实验细节
+
+签名信息（坐标基于 Killer 10.50 16 MB ROM）：
+
+- 签名 FFS 在 `0x94F078`，GUID `414D94AD-998D-47D2-BFCD-4E882241DE32`（FREEFORM，Size `0x102C`）。内含 `WIN_CERTIFICATE_UEFI_GUID`（`wType = 0x0EF1`，RSA2048_SHA256）和两个 `EFI_CERT_BLOCK_RSA_2048_SHA256`。
+- Killer SLI、Gaming K4 等型号在这块区域只差两段各 256 B 的签名（`0x94F1EC–0x94F2EB` 和 `0x94F3FC–0x94F4FB`），PublicKey 完全相同，是真实密钥签名。
+- 签名区域表在 `0x94FEC4`，每项 `0x18` 字节，共 20 项（17 项有效），各段长度相加恰好等于 `0x1000000`（16 MB），首尾相接无空洞。
+
+实测确定的边界：
+
+1. 区域 `#3` 主 BIOS FV（`0x9700C0–0xE00000`）：改 1 字节刷 AFU `/P` 返回 exit 24，在校验范围内。Setup 模块的改动包络（`0xA56A90–0xDBEA8A`）全在 `#3` 内，改 IFR 必被拦。
+2. 区域 `#4` AMI Logo 卷（`0x9500C0–0x9700C0`）：改 1 字节后 AFU `/P` 显示通过（exit 0，日志走完 Updating → Erasing → Verifying → Process completed，耗时 77 秒），但连续三次读回 SPI 都是 0 字节差异。`#4` 是固件拒绝写入的盲区，不是可写入口。
+3. 结论：本板软刷写的"写入集合 == 校验集合"，找不到"能写进去又不用过签名"的窗口。`/RECOVERY` 走同一机制。
+4. 不能拿区域表的 `flags` 字段猜校验范围。按 `flags & 0x200`、`flags & 0x600` 或 `a` 字段分界做过三种推断，结果互相矛盾，均被上面的盲区写入实验推翻。`flags` 的真实含义未解析出来。
+5. UBU 那种把签名区 pad 填 `0xFF` 的做法在本板失败：UBU v1.80 a3 用 `uefireplace` 会擦掉 `0x94F0A4–0x9500A4` 的描述符，而 `iFlashDxe` 里的 `FUN_00002ca4` 会在全镜像倒序扫描签名描述符（特征含 `414D94AD` / `5A88641B` / `4A3CA68B`），找不到就返回 `EFI_SECURITY_VIOLATION` 中止，不存在"没描述符就放行"的分支。
+6. BIOS 菜单里没有关闭 Secure Flash 的开关（`Rom Armor 2` 是 PSP 层选项，与此无关）。
 
 ---
 
-## 三、能走通的那条路：U 盘配置档案
+## 3. 走通的路径：U 盘用户配置档案
 
-ASRock 的 BIOS 提供 **`Save User Default to USB flash drive`** /
-**`Load User Default from USB flash drive`**。
+### 3.1 文件格式
 
-### 档案格式（实测）
+实测档案固定为 61,525 字节：
 
 | 文件偏移 | 内容 |
 |---|---|
-| `0x00` | 板型 ASCII，**32 字节定长**（`"A1818"`） |
-| `0x20` | BIOS 版本 ASCII，**32 字节定长**（`" 10.50"`） |
+| `0x00` | 板型 ID，ASCII 32 字节（`"A1818"`） |
+| `0x20` | BIOS 版本，ASCII 32 字节（`" 10.50"`） |
 | `0x38` | `02 00` |
-| `0x3A` | `u32` 档案体长度（`0xD62`） |
-| `0x55` | `u32` Setup 变量长度前缀（`0x280`） |
-| **`0x59`–`0x2D8`** | **完整的 640 字节 Setup 变量原样副本** |
-| `0x2D9`–`0xDB3` | 档案体其余（其他变量） |
-| 之后 | 全零填充到固定长度 61,525 字节 |
+| `0x3A` | u32 档案体长度（`0xD62` = 3426） |
+| `0x55` | u32 Setup 长度前缀（`0x280` = 640） |
+| `0x59`–`0x2D8` | 640 字节 Setup 变量原样副本 |
+| `0x2D9`–`0xDB3` | 档案体其余部分（其它变量数据） |
+| 之后 | 全零填充到文件末尾 |
 
-**头部没有 CRC / 校验和**（crc32、sum32 × 多种范围都试过）⇒ 可以原地改字节。
+没有 CRC 或校验和（crc32、sum32 在多个范围上试过均不匹配），可以等长原地改字节：
 
-### 为什么这条能通
-
-```
-运行期外部 SetVariable  → 被 SMM 写锁拦          （外部访问路径）
-整片刷写                → 被 Secure Flash 拦      （刷写期校验路径）
-载入用户配置档案        → 固件自己在 SMM 环境里写  （固件内部路径）
+```text
+文件偏移 = Setup 数据起点 + VarOffset      （默认 0x59 + 0x190 = 0x1E9）
 ```
 
-**载入档案不是"刷写"，也不是"运行期外部访问"** —— 它是固件内部组件（Setup / ASRock profile 驱动）
-调用自己的变量服务去写 NVRAM。上面两道关卡在这条路径上都不适用。
-（这一段是**机制推断**；实证事实是：载入后值确实写入 NVRAM 且跨重启持久。）
+### 3.2 为什么这条路径能写
 
-**实测证据**：载入 `0x190 = 03` 的档案后读回 SPI，镜像里出现了
-**8 个此前不存在、且 `+0x190` 与 `+0x191` 都是 `03`** 的 Setup 副本
-（`0x04B695`、`0x04BD4C`、`0x04BFD6`、`0x04C2A5`、`0x04C52F`、`0x04DD0F`、`0x04E7CC`、`0x04EA56`），
-结构交叉验证通过（与已知真副本仅差 5–9 字节）。
+```text
+外部 SetVariable    → SMM 全局变量写锁（Security Violation）
+AFU / Instant Flash → Secure Flash 签名验证（exit 24）
+载入 USB 用户档案   → 固件内部恢复配置（两条外部校验都不在这条路径上）
+```
 
-### 代价
+机制层面（推断）：载入由固件内部的 Setup / 用户配置组件执行变量恢复，因此不经外部 `SetVariable` 锁和刷写签名验证。
 
-**BIOS 菜单里依然不会出现这个条目。** 菜单由 IFR 决定，档案只能改「值」。
-换档位的方式是**换一个档案载入**。
+结果层面（实测，不依赖上述机制推断）：载入 `0x190 = 03` 的档案后重启，Level 3 保持有效。读回 SPI 镜像里出现了 8 个此前不存在、`+0x190` 与 `+0x191` 同时为 `03` 的副本，数据起点分别为：
+
+```text
+0x04B695  0x04BD4C  0x04BFD6  0x04C2A5  0x04C52F  0x04DD0F  0x04E7CC  0x04EA56
+```
+
+每个都与已知真副本只差 5–9 字节，结构验证通过。
+
+代价：菜单里依然不会出现 CPU LLC 选项，换档只能换档案载入；载入会用档案内容整体替换当前 Setup 配置。
+
+### 3.3 旁证边界：2026-11-13 的 AMISCE 5.04 本地测试
+
+这部分记录一次本机做过的 AMI AMISCE 实验（文件在 `C:\BIOS-Work\killer\amisce504\AMISCE_V5.04\`，未包含在本仓库内），说明它证明了什么、没证明什么。
+
+AMISCE 导出的文本配置脚本是纯 ASCII（部分文件是奇数字节数，按 UTF-16 读会错位），共列出 429 个 IFR 中声明过的 question，按 `Token`（HII Token，不是 `VarOffset`）索引。`0x190` 在 IFR 里零引用，不在这 429 项里，所以 AMISCE 的这套文本脚本改不到隐藏的 `0x190`。
+
+五个留存文件的逐行对比结果：
+
+| 文件 | 时间 | 相对原始备份 `nvram_original_backup.txt` 的内容差异 |
+|---|---|---|
+| `nvram.txt` | 18:13 | 无差异 |
+| `nvram_test.txt` | 18:13 | 只把末尾 `Setup Prompt Timeout`（Token `0x1D9`）的 `Value` 从 `=<1>` 改成 `=<10>` |
+| `nvram_test2.txt` | 18:13 | 只把 `Clear MCA at warm rst`（Token `0x11`，脚本内 `Offset =12`）从 Disabled 改为 Enabled |
+| `verify.txt` | 18:18:02 | 与 `nvram_test2.txt` 的改动一致：`Clear MCA at warm rst` 读回为 Enabled；`Setup Prompt Timeout` 仍是原值 |
+| `verify2.txt` | 18:51:11 | 除文件名/时间注释行外与原始备份完全一致，`Clear MCA at warm rst` 又回到 Disabled |
+
+文件能证明的事实是 `Clear MCA at warm rst` 经历了 Disabled → Enabled → Disabled 的变化，且 `Setup Prompt Timeout` 那次数值修改没有在读回里生效。注意脚本里的 `Offset` 是所属 HII VarStore 内的偏移，不是 `Setup` 变量偏移（IFR 主文件里没有 `Clear MCA` 字样，它来自其它驱动提供的 HII 表单）。
+
+不能从文件证明的是写入者：目录里没有留存当时的 AMISCE 命令行参数，也没有记录 18:13 到 18:18 之间是否进过 BIOS Setup 界面手改这一项。因此这份记录不能用来推翻"外部 `SetVariable` 返回 Security Violation"的实测，也不能当作 AMISCE 绕锁成功或失败的定论。本工具仍只推荐已验证的 USB 档案通道。
 
 ---
 
-## 四、读回检测：为什么"当前值"这么难判
+## 4. 读回检测：怎样在 SPI 里找到当前生效值
 
-每次读回的 16 MB 镜像里，Setup 变量有 **150+ 个同源副本**
-（NVRAM compaction 留下的历史版本 + 嵌套 store + 变体名 + 不同 size），
-**而且它们的值并不一样**。
+### 4.1 副本为什么这么多，三种错误筛法
 
-### 三个错判据（都实测翻过车）
+16 MB 镜像里有 150 个以上 `Setup` 同源副本，来自 NVRAM compaction 留下的历史版本，加上空名、异名、不同 NVAR size 的变体，它们的值并不相同。
 
-| 判据 | 会给出 | 为什么错 |
+实测 r5 镜像中，`+0x190` 在共识副本里有 168 个是 `00`、9 个是 `03`，而当时生效值是 `03`。三种直观筛法都会出错：
+
+| 筛法 | 结果 | 错在哪里 |
 |---|---|---|
-| **取多数值** | `Auto` | 实测 `+0x190`：168 个副本是 `00`、9 个是 `03`，**真值是 `03`** |
-| **取偏移最大的副本** | `03` | ❌ **纯属巧合** —— 那是三周前手工 flashrom 写进去的**陈旧副本**，在另一个时间点读的镜像上它会判错 |
-| **按记录名 + size 筛** | 只找到 4 条 | 其余 173 条名字为空或不同 ⇒ 会漏掉 98% 的副本 |
+| 取多数值 | 判为 `00`（168 对 9） | 追加式存储保留旧状态，数量多的是历史版本，不是当前值 |
+| 取全片文件偏移最大的副本 | 选中 `0x0620B7`（值 `03`） | 这是约三周前 flashrom 写探针留下的孤立记录，不在活跃链里。r5 活跃链链尾在 `0x04EA56`（比它小得多）；`0x0620B7` 的值碰巧也是 `03` 才在 r5 蒙对，放到真值为 `00` 的 r4 上就会判错 |
+| 按名字 `Setup` + NVAR `size == 0x291` 筛 | 只命中 4 条（`0x0370B8`、`0x041FF4`、`0x0570B8`、`0x0620B7`） | 漏掉约 98% 的副本。注意 `0x291` 是 NVAR 头的 size 字段值，不是 payload 长度 `0x280`；大量副本名字为空、size 不同 |
 
-### 正确结构：副本是一条**单向链**
+统计口径里出现的 179 和 177 是两个不同特征串的计数：
 
-每个副本的 NVAR 记录头里有一个 **u24「下一条」指针**（位于 `NVAR+6`），
-值是**从本记录数据起点到下一个副本数据起点的字节距离**：
+- `analysis/nvar_audit.py` 默认自动选较高熵窗口（在 r5 上选到 payload 内偏移 `+0x140` 的 `000201323c464b5041464b5000000000`），全片命中 179 处。按名字+size 命中 4 处，漏检 `4/179` 之外的 175 处，即 97.8%。
+- 工具 `detect` 固定用 payload 开头 16 字节 `01000001010100000101000101000101` 做初筛，再做共识比对，保留 177 个副本。这 177 个里只有 4 个满足上面的名字+size 条件，其余 173 个都会被漏掉（173/177 ≈ 97.7%）。
+- 两种算法都指向同一结论：按名字+size 筛会漏掉约 98% 的副本。
 
+### 4.2 NVAR 链指针的准确字节位置
+
+空名副本在 payload 附近的布局如下（`p` 是 payload 起点，即特征串命中处）：
+
+```text
+偏移            字节数   字段
+p - 10 (NVAR+0)   4     "NVAR" 签名
+p - 6  (NVAR+4)   2     u16 size
+p - 4  (NVAR+6)   3     u24 next_ptr（小端；值 0xFFFFFF 即字节 ff ff ff 表示链尾）
+p - 1  (NVAR+9)   1     1 字节属性/标志
+p      (NVAR+10)  ...   Setup payload（0x280 字节）
 ```
-数据起点 0x04B695，头 = b7 06 00  ⇒  0x04B695 + 0x6B7 = 0x04BD4C   ← 正好是下一条 ✓
-数据起点 0x04DA6F，头 = a0 02 00  ⇒  0x04DA6F + 0x2A0 = 0x04DD0F   ← 正好是下一条 ✓
-数据起点 0x04EA56，头 = ff ff ff  ⇒  链尾
+
+命名副本在 flag 字节后还有 `名字 + NUL`，所以数据起点不一定是 `NVAR+10`。统一以内容特征串命中位置为 `p`，不受名字长度影响。
+
+指针是距离而不是绝对地址：
+
+```text
+下一条副本的数据起点 = 本条数据起点 p + next_ptr
 ```
 
-- **链尾标志 = 头前 3 字节 `ff ff ff`**
-- **链内记录严格按写入顺序排列** ⇒ **链尾 = 最近一次写入的状态**
-- 指针自校验命中率：**147/157（r4）**、**166/177（r5）**（落空的少数是散落在外部默认区的孤立副本）
+实测试例（3 个指针字节位于 `p-4`，不是紧挨 `p` 的前 3 字节，中间隔了 `p-1` 的 flag 字节）：
 
-> ⚠ 记录头长度**不是统一的**：命名记录是 `NVAR + u16 size + u24 + 1B + 名字 + NUL + 数据`，
-> 这批空名副本是 `NVAR + u16 size + u24 + 1B + 数据`（数据起点 = `NVAR+10`）。
-> **别按 NVAR 偏移算数据起点**，最稳的锚点是**内容特征串**（Setup payload 前 16 字节），命中点就是数据起点。
+```text
+p = 0x04B695，u24 字节 b7 06 00 → next_ptr = 0x06B7 → 0x04B695 + 0x06B7 = 0x04BD4C ✓
+p = 0x04DA6F，u24 字节 a0 02 00 → next_ptr = 0x02A0 → 0x04DA6F + 0x02A0 = 0x04DD0F ✓
+p = 0x04EA56，u24 字节 ff ff ff → next_ptr = 0xFFFFFF → 链尾
+```
 
-### 活跃链的识别（单张镜像）
+链内记录从旧到新串联，链尾（`next_ptr == 0xFFFFFF` 的那条）就是这条链最近一次写入的状态。同一镜像内的指针自校验命中率：r4 为 147/157，r5 为 166/177；没串进链的主要是外部默认区的孤立记录。
 
-一个镜像里会有两条长链（两个 bank）：
+代码对应关系：`build_chains()` 从 `p` 往前 40 字节内 `rfind(b"NVAR", ...)` 找签名，读 `i+6` 处 u24；若 `p + d` 也是候选副本，就建立前后继关系。候选副本过滤用逐字节众数生成"共识副本"，与共识差异 ≤ 120 字节（`SETUP_COPY_TOL`）才保留。`nvar_audit.py` 用的是和参考命名副本差异 `< 80` 字节。
 
-| 镜像 | 链长 | 链尾（最新） | 链头（最旧） | 变体数 | 尾是否在别处出现 | 区域 |
-|---|---|---|---|---|---|---|
-| r4 | 113 | `0x07624F` | `0x062370` | 3 | 是（冻结） | 高区 [10] |
-| **r4** | **36** | **`0x04945E`** | `0x04227E` | 6 | 否（**活跃**） | 低区 [11] |
-| r5 | 113 | `0x07624F` | `0x062370` | 3 | 是（冻结） | 高区 [10] |
-| **r5** | **55** | **`0x04EA56`** | `0x04227E` | 12 | 否（**活跃**） | 低区 [11] |
+### 4.3 单张镜像怎么挑活跃链
 
-判定顺序：
+镜像里常见两条长链（两个 bank 轮换角色：当前活跃的链和冻结保留旧状态的链）：
 
-1. 链长 ≥ 2 才算真 bank（长度为 1 的是散落副本）
-2. **优先「链尾内容在别的链里找不到」的那条** —— 活跃链的尾是**全新状态**；
-   冻结链的尾当初被抄进过活跃链，所以一定能找到
-3. 再比「链内 payload 变体数」（实测 **12 vs 3**）
-4. **给了基线就直接用「哪条链增长了」判定 ⇒ 100% 确定**
+| 镜像 | 链长 | 链尾（最新） | 链头（最旧） | 变体数 | 尾内容在其它链出现过？ |
+|---|---|---|---|---|---|
+| r4 | 113 | `0x07624F` | `0x062370` | 3 | 是（冻结链） |
+| r4 | 36 | `0x04945E` | `0x04227E` | 6 | 否（活跃链） |
+| r5 | 113 | `0x07624F` | `0x062370` | 3 | 是（冻结链） |
+| r5 | 55 | `0x04EA56` | `0x04227E` | 12 | 否（活跃链） |
 
-**交叉验证**：活跃链 r4→r5 **从 36 条长到 55 条**，冻结链 113 条**一条没动**；
-链尾的值 **r4 = `Auto`、r5 = `Level 3`**，与真实现状完全一致。
+`pick_live_chain()` 的精确选择顺序：
 
-### 加固手段
+1. 先取链长 ≥ 2 的链作为候选池；若一条都没有，退回全部链（含孤立单点）。
+2. 计算每条链的 `tail_seen_elsewhere`（链尾 640 B 内容是否也出现在其它候选链的 payload 集合里）和 `variants`（链内不同 payload 数量）。
+3. 按 `(tail_seen_elsewhere, -variants, -length)` 排序取第一条：先挑链尾没在别处出现的，再挑变体数多的，再挑链长的。
 
-- **共识副本剔除巧合命中**：16 字节特征串是低熵的，用「逐字节众数」造一个典型副本，
-  差异 ≤ 120 字节才算真副本（实测 177 处命中的差异全在 **0–14 字节**，零误判）
-- **DRAM / VTT_DDR 2:1 交叉核对**：DDR4 下 `VTT_DDR ≈ DRAM Voltage / 2`
-  （实测 1300 mV / 650 mV），这条与板型无关，能兜住"整条链认错"的情况
+交叉验证：活跃链从 r4 的 36 条长到 r5 的 55 条，冻结链保持 113 条不变；链尾 `+0x190` 在 r4 为 `Auto`（`00`）、r5 为 `Level 3`（`03`），与上机状态一致。
 
-### 基线模式（最可靠）
+这个启发式在什么情况下会退化：
+
+- 所有候选链的 `tail_seen_elsewhere` 相同时（比如全是 `True`），第一排序键失效，退化为比变体数和链长。
+- 在一张 2026-10-25 的本地 SPI 读盘（`C:\bios_work\ir35201\kli.bin`，97 个副本）上实际遇到过这种情况：链长 82、变体 13 的链与链长 8、变体 2 的链，"尾在别处出现过"都为"是"。工具按变体数选了 82 条的链，链尾值为 `0x190 = 00`，同时"判定依据"那行仍打印固定模板"链尾在其它链里找不到"。所以看报告要以表格列为准。
+- 表格里"低区 [11] / 高区 [10]"是显示标签：代码按 `tail < 0x057000` 输出"低区 [11]"，否则"高区 [10]"，并不是解析出来的固件 bank 编号。
+
+### 4.4 `--baseline` 差集法：代码逻辑与前提
+
+`detect_lines()` 里基线模式做的是全片副本偏移集合差集：
 
 ```python
-new  = sorted(set(copies_now) - set(copies_baseline))   # 两次读取之间新增的副本
-live = new[-1]                                          # 写进去的必然是偏移最大的
-val  = data[live + 0x190]
+new  = sorted(set(copies_now) - set(copies_baseline))   # 当前有、基线没有的副本起点
+gone = sorted(set(copies_baseline) - set(copies_now))   # 基线有、当前消失的副本起点
+if new:
+    live_tail = new[-1]    # 取新增副本里文件偏移最大的那个作为结论
+else:
+    # new 为空：打印提示并退回 4.3 的单镜像推断
 ```
 
-实测 r4→r5 新增 20 处、**0 处消失**（⇒ NVRAM 是**纯追加写**，记录从不搬家），
-新增副本里偏移最大的 `0x04EA56` 就是当前值。
+判断逻辑为什么成立：NVRAM 追加写入时，新记录落在尚未占用的闪存偏移上，旧记录不擦除，于是"当前有而基线没有"的集合就是这两次读盘之间新写入的记录，其中偏移最大的就是最后一次写入。
+
+它成立的前提和代码没拦的坑：
+
+- 前提是两次读盘之间没有发生 NVRAM compaction。compaction 会删除或重排旧记录，一旦旧记录搬走，`new` 里就会混进非本次写入的副本，"差集里偏移最大"就失效了。r4→r5 实测新增 20 处、消失 0 处，只是那一次读盘区间内没有 compaction，不能据此认定 NVRAM 永不搬家。
+- 代码只检查 `new` 非空，没有检查 `gone == 0`。报告会打印"新增 N 处、消失 M 处"，看到 `M` 不为 0 时要警惕 compaction。另外 `certain=True` 时报告标题仍写"读活跃链的链尾记录"，实际读的 `live_tail` 是 `new[-1]`，不一定在链尾。
+- `--baseline` 的帮助字符串里写着"靠哪条链增长判定"，那是 help 文案没跟上实现，真实代码就是上面的 `new[-1]`。命令输出还会额外打印 `new` 里 `+0x190` 各取值的分布（如 `Level 3×9, Auto×…`），人工核对很方便。
+
+关于 20、19、8 三个数的口径：它们都来自 r4→r5 对比，统计对象不同。
+
+| 数字 | 统计口径 |
+|---|---|
+| 20 | 全片副本起点集合差集的新增个数 `len(new)` |
+| 19 | 活跃链链长净增（36 → 55）；只算挂在该链上的记录增减，链指针重挂可能让链内净增小于差集新增数 |
+| 8 | 新增副本里 `+0x190 = 03` 且 `+0x191 = 03` 两个条件同时满足的副本个数 |
+
+### 4.5 最后的交叉核对
+
+判定完成后，工具会读结果里 `+0x1A8`（DRAM Voltage）和 `+0x1A6`（VTT_DDR）检查 DDR4 的 2:1 关系：要求 `DRAM` 在 800–2000 mV 内且 `|2×VTT − DRAM| ≤ 60 mV`（例如 1300 / 650 mV）。对不上时会打印提示，说明这条记录可能不是真 Setup 或选错了链。
 
 ---
 
-## 五、诚实的边界
+## 5. 结论边界汇总
 
-- **单张镜像的活跃链判定是「推断」**，不是数学证明。证据充分（体量、变体数、尾唯一性三重），
-  但想要 100% 确定就加 `--baseline`。工具会把判定依据打印出来供人工复核。
-- **为什么 168 个 `00` 副本还在**：NVRAM 是追加日志，旧版本不会被删除。
-  链里 `03` 与 `00` 交替出现，说明有**不同的写入者**（档案载入路径写全量副本、
-  BIOS Setup 自己写它认识的那个快照）。工具不去猜每个写入者是谁，只看**写入顺序**。
-- **档案载入能绕开那两个关卡**是机制推断；实证事实是"载入后值确实落进 NVRAM 并跨重启持久"。
-- **菜单条目拿不回来**（除非改 IFR + 写签名区 + 有编程器兜底）。
-  本工具解决的是「值」，不是「条目」。
+- 已真机证实：Killer 10.50 上通过 USB 档案写 `Setup+0x190` 能改 CPU LLC 并跨重启保持；外部 `SetVariable` 全部被 SMM 锁拒绝；AFU 刷改过的主 BIOS 区被 Secure Flash 拦在 exit 24。
+- 属于机制推断：档案载入在 SMM 内部走了哪条变量写路径、为什么不受全局锁限制。实证只到"载入后值落进 NVRAM 且跨重启持久"这一层。
+- 属于启发式：单镜像选活跃链。基线差集法更强，但以"两次读取之间无 compaction"为前提。
+- 尚未上机验证输出电压：数值电压字段（`0x18C/0x194/0x197/0x19B`）与枚举（`0x1B1/0x1B2`）有静态代码证据，但缺 SVI2 或万用表实测。
+- 未完全查明：VarStore `0x2E` `DRAM` 的运行期来源与初值成因（它的 IFR 位置、门控分支和作用域已完全查明）。
 
 ---
 
-## 附录 A：Killer 的 CPU LLC 与 K4 的 CPU LLC 是什么关系
+## 附录 A：Killer 与 K4 的 CPU LLC 对照
 
-**一句话**：**是同一个变量里的同一个字段**。ASRock 在 Killer 上删掉的只有「菜单那一层」。
+### A.1 同一个字段，三层拆开看
 
-### 三层拆开看
-
-| 层级 | X370 Gaming K4 10.50 | X370 Killer SLI 10.50 |
+| 层级 | Gaming K4 10.50 | Killer SLI 10.50 |
 |---|---|---|
-| **变量定义** | 出厂默认 `Setup` 变量 **640 B**，VarStoreId `0x1`，GUID `EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9` | **同一份定义**，逐字节只差 **2 处**：`+0xB3: 01/02`、`+0xB4: 00/02`（与电压无关） |
-| **字段定义** | `VarOffset 0x190` · `Size 8` · `Min 0` · `Max 5` · `Flags 0x10` | **完全相同** |
-| **菜单条目** | `OneOf` question，`QuestionId 0xF9`，6 个选项 `Auto` + `Level 1..5` | **`VarOffset 0x190` 零引用**（连隐藏占位都没有） |
+| 变量定义 | `Setup` 变量 640 B，VarStoreId `0x1`，GUID `EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9` | 同一定义，默认变量逐字节只差 2 处：`+0xB3`（`01`/`02`）与 `+0xB4`（`00`/`02`），与电压无关 |
+| 字段定义 | `VarOffset 0x190`，`Size 8`（单位 bit，即 1 字节），`Min 0`，`Max 5`，`Flags 0x10` | 后端读取偏移与编码一致 |
+| 菜单条目 | `OneOf` question，QId `0xF9`，选项 `Auto` + `Level 1..5` | IFR 中零引用 |
 
-⇒ 两版的电压字段布局**完全一致**，`0x190` 在两板上就是同一个字段，不是"碰巧同偏移的两个不同字段"。
+### A.2 K4 的 question 原文
 
-### K4 那条 question 的完整定义（IFR 原文）
-
+```text
+OneOf Prompt: "CPU Load-Line Calibration{p200#Level %d",
+              Help: "FFSGUID:0951C12E-7D7E-49c9-93AA-593E8135904A",
+              QuestionFlags: 0x10, QuestionId: 0xF9,
+              VarStoreId: 0x1, VarOffset: 0x190,
+              Flags: 0x10, Size: 8, Min: 0x0, Max: 0x5, Step: 0x0
+              { 05 91 D7 03 D8 03 F9 00 01 00 90 01 10 10 00 05 00 }
+  OneOfOption "Auto"    Value 0 (Default, MfgDefault)
+  OneOfOption "Level 1" Value 1   （Level 2..5 对应 Value 2..5）
+外层：GrayOutIf (EqIdVal QuestionId 0x206, Value 0x1)
+      QId 0x206 = VarStoreId 0x5 "AMICallback" +0x00（声明 Size 0x2 = 16 位）
 ```
-0x2AE01: OneOf Prompt: "CPU Load-Line Calibration{p200#Level %d",
-                Help: "FFSGUID:0951C12E-7D7E-49c9-93AA-593E8135904A",
-                QuestionFlags: 0x10, QuestionId: 0xF9,
-                VarStoreId: 0x1, VarOffset: 0x190,
-                Flags: 0x10, Size: 8, Min: 0x0, Max: 0x5, Step: 0x0
-                { 05 91 D7 03 D8 03 F9 00 01 00 90 01 10 10 00 05 00 }
-0x2AE12:   OneOfOption Option: "Auto"    Value: 0, Default, MfgDefault
-0x2AE19:   OneOfOption Option: "Level 1" Value: 1
-           … Level 2 / 3 / 4 / 5 (Value 2..5)
-```
-外层门控：`GrayOutIf` + `EqIdVal QuestionId: 0x206, Value: 0x1`
-（`QId 0x206` = VarStoreId `0x5`「AMICallback」`+0x00`）
+
+`{p200#...}` 是 IFRExtractor 对 HII 颜色/格式标记的文本化输出。opcode 头 `05 91` 的长度字节 `0x91 & 0x7F = 0x11` = 17 字节，与花括号内 17 字节一致。
 
 对照 Killer 的 SOC LLC：
-```
-0x2AEA0: OneOf Prompt: "VDDCR_SOC Load-Line Calibration…", QuestionId: 0xF7,
-                VarStoreId: 0x1, VarOffset: 0x191, Size: 8, Min 0, Max 5
-                { 05 91 E0 03 E1 03 F7 00 01 00 91 01 10 10 00 05 00 }
-```
-**opcode 形状完全同型**（`05 91 <prompt_id> <help_id> <qid> 00 01 00 <voffset> 01 10 10 00 05 00`），
-说明两板来自**同一套 VFR 源**，Killer 只是把这条 question 从源码里删了。
 
-### ⚠ 陷阱：两板的 QId 完全不可比
+```text
+0x2AEA0: OneOf Prompt: "VDDCR_SOC Load-Line Calibration…", QuestionId: 0xF7,
+         VarStoreId: 0x1, VarOffset: 0x191, Size: 8, Min 0, Max 5
+         { 05 91 E0 03 E1 03 F7 00 01 00 91 01 10 10 00 05 00 }
+```
+
+opcode 字节骨架完全一致，说明两板出自同一套 VFR 源文件。
+
+### A.3 QId 跨版本不可比
 
 | VarOffset | Killer 10.50 | K4 10.50 |
 |---|---|---|
-| `0x190` | **无 question** | CPU Load-Line Calibration（QId **0xF9**） |
-| `0x191` | VDDCR_SOC LLC（QId **0xF7**） | VDDCR_SOC LLC（QId **0xFB**） |
-| `0x1B1` | VDDCR SOC Voltage（QId **0xF9**） | **无** |
-| `0x1B2` | Vcore Offset Voltage（QId **0xF8**） | **无** |
+| `0x190` | 无 question | CPU LLC（QId `0xF9`） |
+| `0x191` | VDDCR_SOC LLC（QId `0xF7`） | VDDCR_SOC LLC（QId `0xFB`） |
+| `0x1B1` | VDDCR SOC Voltage 枚举（QId `0xF9`） | 无 |
+| `0x1B2` | Vcore Offset Voltage 枚举（QId `0xF8`） | 无 |
 
-**同一个 QId `0xF9` 在两板上指的不是同一个条目** —— 两版 IFR 是各自独立编译的
-（Killer 从 `0xF7` 起连续编号，K4 从 `0xF8`/`0xF9` 起）。
-⇒ **任何"按 QId 移植"的思路都是错的。**
+QId `0xF9` 在 Killer 指 SOC 电压，在 K4 指 CPU LLC。两板 IFR 独立编译、编号空间不同。Killer 的 `0x00–0x11F` 已全满，新增 question 要选 `0x294` 之后的空闲 QId，且先 grep 确认没被 `EqIdVal` / `EqIdValList` 引用。移植时只能按 `VarOffset` + `VarStoreId` 对位，不能按 QId 对位。
 
-### 物证：Killer 里那条 question 的「墓碑」
+### A.4 墓碑字符串
 
-Killer 的 Setup 模块里，**那条 question 的两条字符串原封不动地留着**：
+Killer 的 Setup 模块里保留了那条被删 question 的两条字符串，但没有任何 opcode 引用它们：
 
-| | K4 | Killer |
+| 字符串 | K4 | Killer |
 |---|---|---|
-| Prompt 串 `CPU Load-Line Calibration{p200#Level %d` | `@0x3BBD8` | **`@0x3BC95`（孤儿）** |
-| Help 串 `FFSGUID:0951C12E-7D7E-49c9-93AA-593E8135904A` | `@0x3BC45` | **`@0x3BD02`（孤儿）** |
-| `OneOf` 本体 | `@0x2AE01` | **不存在** |
+| Prompt `CPU Load-Line Calibration…` | `@0x3BBD8` | `@0x3BC95`（孤儿） |
+| Help `FFSGUID:0951C12E-7D7E-49C9-93AA-593E8135904A` | `@0x3BC45` | `@0x3BD02`（孤儿） |
+| `OneOf` 本体 | `@0x2AE01` | 不存在 |
 
-⇒ ASRock 是**把 question 从 VFR 源码里删掉后重新编译**，字符串池没清理干净。
-这条比"IFR 里零引用"更能说明问题 —— 它证明**这条 question 曾经存在过**。
+字符串残留 + opcode 消失，说明 ASRock 在 VFR 源码里删掉了这条声明再重新编译，而不是用 `SuppressIf` 隐藏。偏移坐标取自逆向时的 IFRExtractor 导出，换工具版本请按字符串内容重新定位。
 
-> 💡 顺带解开一个旧误会：`0951C12E-7D7E-49C9-93AA-593E8135904A` **不是模块 GUID**，
-> 而是 ASRock 塞进这条 question 的 `Help` 字段里的 **FFSGUID 标签**。
-> 所以之前在 16 MB 里用四种字节序 + 三种文本编码都搜不到它 —— 它本来就只是个逻辑标签。
+### A.5 `Help` 里的 `FFSGUID:0951C12E-…` 是什么
 
-### 后端：两版逐字节等价
+这个 `Help` 引用的是帮助配图，不是驱动 GUID，也不是门控标记。`0951C12E-7D7E-49C9-93AA-593E8135904A` 是 ROM 里一个真实 FFS 文件的 GUID，字节证据如下：
 
-| 检查 | 结果 |
-|---|---|
-| 模块 GUID 集合 | 各 **549** 个，**差集 0 / 0** |
-| `IR35201Pei`（Infineon IR35201 多相 VRM 驱动） | 两版都是 **4288 B**，**只差 8 处且每处都是 ±1**（`BD→BC`、`CE→CD`×5、`BF→BE`）⇒ 纯 TE 重定位，**逻辑等价**；两版都含 Setup 变量描述符 GUID 字节序列 |
-| `Setup` 模块 body | Killer 541,088 B / K4 **540,928 B**（差 +160）；位移 **−189** 下 **347,924 B（64.3%）连续相同**，其中 `0x030BFD..0x083B01` 单段就有 **339,716 B** |
+1. 在官方镜像解包目录 `stock.bin.dump` 中能找到该 GUID 命名的 FFS 目录，位于嵌套压缩卷内：`…\7 9E21FD93-…\0 EE4E5898-3914-4259-9D6E-DC7BD79403CF\1 Volume image section\0 5C60F367-A505-419A-859E-2A4FF6CA6FE5\374 0951C12E-7D7E-49C9-93AA-593E8135904A`。
+2. 它的 section 是 `EE4E5898-…` 容器下的 `Raw section`，`body.bin` 大小 14,481 字节，开头是 PNG 签名 `\x89PNG\r\n\x1a\n`，IHDR 为 280×350、8 bit、RGBA（颜色类型 6）。
+3. 直接在 16 MB 裸 ROM 里搜它的混合端序字节（`2E C1 51 09 …`）是 0 命中，因为这个 FFS 在 LZMA 压缩卷内部，压缩后明文字节不在裸镜像里。同理裸扫 Setup 模块自身 GUID 也是 0 命中，所以"裸搜不到 ⇒ 不是 ROM 里的真实 FFS"推断不成立。
+4. 图片也不是空白图。解压 IDAT 并还原 PNG 行滤波后：所有像素 RGB 都是 `(255, 255, 255)`，Alpha 通道有 18 个离散值（从 0 到 255 不等，如 0、16、32、48、64、80、96、112…）。图案是用不透明白色线条画在透明底上的示意图——铺在白底上看是白色一片（像空白），抽出 Alpha 通道就能看见线条。Killer 工作目录里留存的 `0951_alpha.png`、`0951_on_gray.png` 就是当时抽 Alpha 通道、铺灰底查看的产物。
 
-⇒ 差异**全部集中在 IFR 与字符串区**（Killer 的 `0x023AF9` 之前那一带），
-代码段与其余菜单基本一致。
+为什么 CPU LLC 的 Help 是 `FFSGUID:` 而旁边 SOC LLC 是英文说明文字：这是 ASRock 帮助系统的两种内容形式——`Help` 字段既可以填帮助文字，也可以用 `FFSGUID:` 指向一张示意图。这张图恰好就是给 CPU LLC 配的说明图（线条示意图），SOC LLC 配的是文字。字段语义到此就闭环了，不需要再往驱动或门控方向猜。
 
-### 所以为什么不能"把 K4 的 question 复制到 Killer"
+### A.6 为什么不直接把 K4 的 question 补回 Killer
 
-1. **QId 会撞车**：Killer 已占用 `0xF7/0xF8/0xF9/0xFA`（含义还和 K4 不同）
-2. **门控不同**：K4 的灰化门是 `QId 0x206`（VarStoreId `0x5`「AMICallback」），
-   Killer 是 `QId 0x204`（VarStoreId `0x4`「SystemAccess」）—— **不是同一条字节**
-3. **字符串池要重算** ID 偏移，牵一发动全身
-4. 最要命的是：**改 Setup 模块 = 写签名区 `[3]` = 要有编程器兜底**
+不走 IFR 补丁路线的原因：
 
-⇒ 所以我们最后**没有走这条路**，改用 U 盘配置档案直接改**值**，把「菜单层」整个绕开了。
-（真要走 IFR 路线，本仓库早先做的 `verify/always2_setup.bin` 是最优版本：
-新加的 question **只受 `GrayOutIf 0x204==1`** 约束，不受 Killer 那张表单的 DRAM 二选一影响。）
+1. QId 撞车：不能照搬 K4 的 `0xF9`，得在 Killer 上找未占用且未被条件表达式引用的 QId。
+2. 门控字节不同：K4 灰化门 `QId 0x206` 是 `AMICallback`（VarStore `0x5` `+0x00`，16 位）；Killer 对应的是 `QId 0x204`（`SystemAccess` VarStore `0x4` `+0x00`，8 位），不是同一个字节。如果把新 question 放进 Form `0x29EC` 内部，还会被 `0x254`/`0x255` 分支压制。
+3. 长度联动：一次插入 `OneOf` 及选项大约增加 61 字节 opcode，需要同步改 IFR/HII 相关长度、section/FFS 长度和卷内布局，再用独立解析器确认 IFR diff 只有新增那一块。
+4. 决定性障碍是刷不进去：改后的 Setup 落在签名区 `#3`，AFU 和 Instant Flash 都过不去 Secure Flash（exit 24）。要刷只能走 Linux flashrom 直写 SPI 或 CH341A 编程器，属于直接改写固件芯片的高风险操作。
 
-### 没搞明白的一点（如实标注）
+USB 用户配置档案路线不需要改 IFR、签名区或编程器，代价只是菜单里仍不出现条目、用多份档案切换档位。，IFR、签名区和编程器都不再是前提，代价只是菜单里仍不出现条目、用多份档案切换档位。
 
-K4 这条 question 的 `Help` 字段填的是 `FFSGUID:0951C12E-…`，
-而它旁边的 SOC LLC 填的是正常的人话帮助文本（"…helps prevent VDDCR_SOC voltage droop…"）。
-**为什么这条是 FFSGUID、不是人话，没有证据，不下结论。**
-可能是这版 VFR 源码里帮助文本为空、构建工具用 FFSGUID 占位；也可能是 ASRock 特意加的标记。
+## 相关工件指纹（便于复核 IFR 行号）
+
+本文引用的 Killer 10.50 IFR 行号对应下列锁定工件（与 `C:\bios\UEFI-Corpus` 语料库 golden 一致）：
+
+- Setup PE32 body：541,088 字节，SHA256 `22AED5331E5EA3195606646E7E7D4D27A8B7CF242D382405D665757761DFB16A`
+- IFR 文本 `setup.en-US.ifr.txt`：385,350 字节，SHA256 `F0B97B9CC44E5FAE5F38C672C0030D6CBB7ACF07868284C892E301BDE3826925`
