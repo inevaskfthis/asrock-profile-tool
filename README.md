@@ -4,7 +4,7 @@
 
 
 
-[HOW-IT-WORKS.md](HOW-IT-WORKS.md)。
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md)
 **中文** ｜ [English](#english-documentation)
 
 ---
@@ -272,22 +272,6 @@ Setup 起点自动探测靠两条约束：长度前缀前有 3 个 `0x00` 填充
 - Windows GBK 控制台里，`⚠ ✔ ✘ ⇒ ↔` 会自动替换成 `[!] [OK] [X] => <->`，中文照常显示，不会因为 `UnicodeEncodeError` 崩溃。
 - 译文以中文原文为 key 查表，漏译只会显示中文，不会报错。文件权限、占用等 `OSError` 会显示为干净的单行错误，不抛 traceback。
 
-## 打包与测试
-
-```bash
-pip install pyinstaller
-python build.py
-```
-
-也可以手动 `pyinstaller --onefile --name asrock_profile --console asrock_profile.py`，产物在 `dist/`。`build.py` 会先删掉 `build/` 和 `dist/` 再打包，完成后运行产物的 `--version` 核对源码版本号，防止旧文件被占用没删干净。打包前请先关掉正在运行的 exe。
-
-用 `--console` 是因为命令行模式和交互菜单都要输出到 stdout。确实不想要黑框可以改用 `--noconsole`，代码对 `sys.stdout` 为空做了保护不会崩，但代价是命令行模式完全没输出。
-
-运行测试：
-
-```bash
-python selftest.py
-```
 
 没有真实档案时测试会自动合成一份合法档案。测试覆盖 CLI、交互菜单、板型与电压警告、`detect`、中英翻译完整性和 GBK 编码回归。Linux / macOS 上逻辑层一样可用，但没在真机控制台逐一测过编码和交互边界。
 
@@ -304,12 +288,9 @@ dist/                预编译 Windows exe
 LICENSE              MIT
 ```
 
-## 贡献与许可证
+## 补充
 
-补充其它板型的字段偏移表欢迎提 PR 或 issue。提 issue 请附 `asrock_profile info <你的档案>` 的输出，以及对应 BIOS 版本 Setup 模块的 IFR 片段。
-
-MIT © inevaskfthis —— 见 [LICENSE](LICENSE)。
-
+补充其它板型的字段偏移表/llc修改路径欢迎提 PR 或 issue！
 ---
 
 # English documentation
