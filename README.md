@@ -2,35 +2,21 @@
 
 不需要任何破坏性的不可恢复手段，轻松恢复X370 killer SLI的CPU防掉压（CPU Load-Line Calibration，`Setup+0x190`）。
 
-
-
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md)
 **中文** ｜ [English](#english-documentation)
 
 ---
 
-# 中文
-
 ## 注意！
 
-- **仅在Rev 1.03的主板上实测过 CPU LLC 可生效！** 据推断，通用的CPULLC修改只适用于使用IR35201等纯数字pwm的主板，而常见的ISL95712需要硬件配合（比如X370 Gaming X的防掉压实现）
+- **仅在Rev 1.03的主板上实测过 CPU LLC 可生效！** 据推断，通用的CPU LLC修改只适用于使用IR35201等纯数字pwm的主板，而常见的ISL95712需要硬件配合（比如X370 Gaming X的防掉压实现）
 - **作者不承担任何通过本工具修改vcore offset/LLC所造成的硬件损坏！**
 
 本工具的核心原理是通过Asrock uefi里的“通过usb驱动器载入超频配置”功能，通过注入Profile文件中的变量修改，相关字符串被删去但是后端仍然存在（类似X370 Gaming K4）的CPU LLC
-绕过**运行期直接写变量**（UEFI Shell 下 `setvar`、`dmpstore -l` 只会得到 `Security Violation` SMM 全局写锁 ）以及**Secure Flash**
+绕过**运行期直接写变量**（UEFI Shell 下 `setvar`、`dmpstore -l` 只会得到 `Security Violation` SMM 全局写锁 ）以及该死的**Secure Flash**
 
-## Intro
-
-### 双击 exe 或拖入档案
-
-| 运行方式 | 行为 |
-|---|---|
-| 双击 exe（真实控制台窗口） | 自动扫描档案，选一个编号进菜单改值 |
-| 把档案文件拖到 exe 上 | 直接打开这个档案进菜单 |
-| 在脚本或管道里无参数调用（非 TTY） | 只打印用法速查并退出，不会挂住脚本 |
-| 带子命令（如 `asrock_profile.exe info x`） | 执行命令行模式 |
-
-自动扫描的位置：用户家目录、`H:\`、`E:\`、`D:\`、`F:\` 和当前目录（只查一层子目录，不全盘扫）。
+## How To Use:
+双击exe或脚本即可，脚本会自动扫“'/home' 'H:\' 'E:\' 'D:\' 'F:\'”以及当前目录下符合条件的文件，拖入profile文件到exe上直接打开profile
 
 菜单界面：
 
@@ -45,7 +31,7 @@
   0) 退出
 ```
 
-选 `1` 或 `2` 输入档位后，改动先进入"待写入"列表；再选 `5` 写出到新文件，程序会打印字节级 diff 和自检结果，并自动切到新文件，方便接着做下一档。
+选 `1` 或 `2` 输入档位后，改动先进入"待写入"列表；再选 `5` 写出到新文件，程序会打印字节级 diff 和自检结果，并自动切到新文件
 
 ### 命令行
 
@@ -83,10 +69,10 @@ asrock_profile boards
 
 常用参数：
 
-- `-o FILE`：指定输出文件名（默认 `<输入>.mod`）。`--inplace` 直接覆盖原档案。
-- `--dry-run`：`set` 和 `inject` 可用，只打印改动不写盘。
-- `info` 加 `--dump-setup OUT`：顺带导出档案里的原始 Setup 数据。
-- `--setup-offset N` / `--setup-size N`：手工指定 Setup 数据起点的文件偏移和字节大小（`info`/`get`/`set`/`dump`/`inject` 都支持）。自动探测失败时才需要给。
+- `-o FILE`：指定输出文件名（默认 `<输入>.mod`）。`--inplace` 直接覆盖原档案
+- `--dry-run`：`set` 和 `inject` 可用，只打印改动不写盘
+- `info` 加 `--dump-setup OUT`：顺带导出档案里的原始 Setup 数据
+- `--setup-offset N` / `--setup-size N`：手工指定 Setup 数据起点的文件偏移和字节大小（`info`/`get`/`set`/`dump`/`inject` 都支持）
 
 ## 字段表与别名
 
@@ -165,42 +151,13 @@ Killer 10.50 IFR 引用情况（已对 Killer 10.50 IFR 文本逐项核对）：
 
 注意：`QId 0x254` 和 `0x255` 不在 `Setup` 变量（VarStoreId `0x1`）里。它们属于 VarStoreId `0x2E`（名字也叫 `DRAM`，GUID 与 Setup 相同，声明大小 `0x59`），偏移分别是 `+0x56` 和 `+0x57`。所以改档案里的 `Setup` 字节改不到这两个门控。SPI 的 NVAR 里找不到持久化的 `DRAM` 变量，它的运行时来源还没完全查清。实测这台机器页面上共 7 项且 SOC 防掉压可改，对应的是 `0x254 == 1` 的分支——所以 `0x191` 并不是所有配置下都无条件显示。
 
-### 电压写入规则与后端证据
-
-写入规则：
-
+### 写入规则
 - `--vcore-offset` 和 `--vcore-fixed` 不能同时给（共用 `0x18B`），SOC 的两个同理。同时给会报错。
 - 给了电压数值就不要再配 `--vcore-mode` / `--soc-mode`，模式会自动切（Offset → 1，Fixed → 2）。
 - 取值范围按 IFR 卡死，越界报错：Vcore 偏移 `-100…+300 mV`，SOC 偏移 `0…+300 mV`，固定电压 `0…2500 mV`。
 - 超过实用上限只打 `[电压警告]`，不会拦写：Vcore 固定值 > `1550 mV`，SOC 固定值 > `1300 mV`。
 
-后端消费证据（静态证据和上机实测分开看）：
-
-- `0x190`（CPU LLC）：上机实测改值有效并跨重启保持。后端侧也有静态佐证——AOD 链模块 `AodSetupDxe` 引用 PCD `PcdVfrOneof_AodLLCKCtrl`，且 Killer 与 K4 的 `AodSetupDxe`、`AodSmm*`、`AodDxe` 逐字节相同。
-- 其它电压字段：静态指令对比能看到它们在代码里被读取。比如 `CbsBasePeiZP` 中这 7 个偏移的 load 指令在 Killer 与 K4 上 7/7 字节完全相同、文件偏移一致；`DramTweakerDxe` 两版 SHA256 相同且含 `0x18B/0x194/0x196/0x197/0x19B` 访问。但字节模式扫描只是弱证据（可能有巧合，也漏掉 PCD/SMM 间接访问），不能证明电压真的加到了 VRM 输出上。
-- 所以 `0x18C/0x194/0x19B/0x197` 和枚举档位改完是否真改变输出电压，需要用 SVI2 读数（HWiNFO 的 SVI2 TFN）或万用表实测确认。
-
-## 检测当前 CPU LLC（`detect`）
-
-Killer 菜单里看不到 CPU LLC 当前档位，只能把 SPI 读出来分析。
-
-```bash
-# 先读整片 SPI（Windows，管理员权限，在 AFUWINx64.EXE 所在目录执行）
-AFUWINX64.EXE E:\spi\r5.bin /O
-
-# 单张镜像分析（推断）
-asrock_profile detect r5.bin
-
-# 带上一次读的镜像做对照（更可靠，前提见下）
-asrock_profile detect r5.bin --baseline r4.bin
-
-# 顺便核对当前值是否等于某份档案里写的值
-asrock_profile detect r5.bin --expect cpullc-L3
-```
-
-`detect` 不挑平台，Linux 下 flashrom 读出的镜像也能分析。输入文件小于 1 MB 时按配置档案处理，只显示档案里写明的值，并提示这不是主板当前生效值。
-
-### 判定逻辑简版
+### 判定逻辑
 
 镜像里有上百个 `Setup` 历史副本，值并不一样。实测 r5 里 `+0x190` 有 168 个副本是 `00`、9 个是 `03`，真正生效的是 `03`，所以不能取多数值。全片文件偏移最大的副本也不可靠：本例最大偏移的 `0x0620B7` 是几周前 flashrom 探针留下的孤立旧副本，不在当前活跃链里。
 
@@ -272,20 +229,15 @@ Setup 起点自动探测靠两条约束：长度前缀前有 3 个 `0x00` 填充
 - Windows GBK 控制台里，`⚠ ✔ ✘ ⇒ ↔` 会自动替换成 `[!] [OK] [X] => <->`，中文照常显示，不会因为 `UnicodeEncodeError` 崩溃。
 - 译文以中文原文为 key 查表，漏译只会显示中文，不会报错。文件权限、占用等 `OSError` 会显示为干净的单行错误，不抛 traceback。
 
-
-没有真实档案时测试会自动合成一份合法档案。测试覆盖 CLI、交互菜单、板型与电压警告、`detect`、中英翻译完整性和 GBK 编码回归。Linux / macOS 上逻辑层一样可用，但没在真机控制台逐一测过编码和交互边界。
-
 ## 目录结构
 
 ```text
 asrock_profile.py    主程序（命令行 + 交互式控制台菜单）
 selftest.py          测试脚本
 _ia_driver.py        交互菜单测试用的假 TTY 驱动
-build.py             PyInstaller 打包与版本自检
 HOW-IT-WORKS.md      原理、Secure Flash 边界与 Killer/K4 对比
 analysis/            逆向用的分析脚本（需自备 BIOS 镜像和解包目录）
 dist/                预编译 Windows exe
-LICENSE              MIT
 ```
 
 ## 补充
