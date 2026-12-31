@@ -6,10 +6,7 @@
 
 **中文** ｜ [English](#english-documentation)
 
----
-
 ## 注意！
-
 - **仅在Rev 1.03的主板上实测过 CPU LLC 可生效！** 据推断，通用的CPU LLC修改只适用于使用IR35201等纯数字pwm的主板，而常见的ISL95712需要硬件配合（比如X370 Gaming X的防掉压实现）
 - **作者不承担任何通过本工具修改vcore offset/LLC所造成的硬件损坏！**
 
@@ -17,7 +14,7 @@
 绕过**运行期直接写变量**（UEFI Shell 下 `setvar`、`dmpstore -l` 只会得到 `Security Violation` SMM 全局写锁 ）以及该死的**Secure Flash**
 
 ## How To Use:
-双击exe或脚本即可，脚本会自动扫“'/home' 'H:\' 'E:\' 'D:\' 'F:\'”以及当前目录下符合条件的文件，拖入profile文件到exe上直接打开profile
+双击exe或脚本即可，脚本会自动扫“'/home' 'H:\' 'E:\' 'D:\' 'F:\'”以及当前目录下符合条件的文件，拖入profile文件到exe上直接打开profile。
 
 菜单界面：
 
@@ -149,9 +146,6 @@ Killer 10.50 IFR 引用情况（已对 Killer 10.50 IFR 文本逐项核对）：
 | `QId 0x255 == 1` | 以上三项全部隐藏 |
 
 这三项外面还各有一层 `GrayOutIf (QId 0x204 == 1)`，为 1 时变灰不可编辑。
-
-注意：`QId 0x254` 和 `0x255` 不在 `Setup` 变量（VarStoreId `0x1`）里。它们属于 VarStoreId `0x2E`（名字也叫 `DRAM`，GUID 与 Setup 相同，声明大小 `0x59`），偏移分别是 `+0x56` 和 `+0x57`。所以改档案里的 `Setup` 字节改不到这两个门控。SPI 的 NVAR 里找不到持久化的 `DRAM` 变量，它的运行时来源还没完全查清。实测这台机器页面上共 7 项且 SOC 防掉压可改，对应的是 `0x254 == 1` 的分支——所以 `0x191` 并不是所有配置下都无条件显示。
-
 ### 写入规则
 - `--vcore-offset` 和 `--vcore-fixed` 不能同时给（共用 `0x18B`），SOC 的两个同理。同时给会报错。
 - 给了电压数值就不要再配 `--vcore-mode` / `--soc-mode`，模式会自动切（Offset → 1，Fixed → 2）。
@@ -180,7 +174,7 @@ Killer 10.50 IFR 引用情况（已对 Killer 10.50 IFR 文本逐项核对）：
 - 部分提示行会把 Markdown 星号原样打印出来（如 `**推断**`）。
 - 表格里的"低区 [11] / 高区 [10]"是按偏移 `0x057000` 划分的标签，不是解析出来的 bank 编号。
 
-NVAR 字节布局、链指针计算和 179/177 统计口径的详细说明见 HOW-IT-WORKS.md 第四节。
+NVAR 字节布局、链指针计算和 179/177 统计口径的详细说明见 HOW-IT-WORKS.md 。
 
 ## 板型检查与警告
 
