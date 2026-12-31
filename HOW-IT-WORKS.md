@@ -1,33 +1,23 @@
-# 实现原理 / How it works
+# How it Works？？？？
 
-本文记录 CPU Load-Line Calibration（`Setup+0x190`）在 ASRock X370 Killer SLI 10.50 上为什么菜单里删了却还能生效、为什么免刷写改值要走 U 盘用户配置档案，以及怎样从 SPI 镜像判断当前生效值。对照母版为 X370 Gaming K4 10.50。
-
-文中的证据分三种：真机实测、静态固件分析、机制推断。静态匹配不等于上机生效，推断也不冒充实测。
-
-**English summary.** CPU LLC (`Setup+0x190`) is absent from the menu IFR on Killer SLI 10.50, but the consuming backend is identical to Gaming K4 10.50. ASRock's USB user-profile loader writes the embedded 640-byte Setup variable into NVRAM through an internal firmware path, bypassing the SMM runtime `SetVariable` lock and Secure Flash ROM-signature checks. Finding the active value in a SPI image requires reconstructing the NVAR chain linked by a u24 distance pointer at `NVAR+6`; majority voting and highest file offset both fail. Single-image chain selection is a heuristic, and `--baseline` offset-set diffing (`new[-1]`) is reliable only if no NVRAM compaction occurred between reads.
-
----
-
-## 1. 菜单里没有，值为什么仍然有效
-
-菜单里有没有条目，和值有没有人读，由两套不同代码决定：
-
+为什么这东西能实现？
+菜单里没有，为什么CPULLC生效？
 | 层面 | 由什么决定 | 在哪 |
 |---|---|---|
 | 菜单条目 | IFR 里的 question 声明、Form `Ref` 入口、`SuppressIf` / `GrayOutIf` | `Setup` 模块（GUID `899407D7-99FE-43D8-9A21-79EC328CAC21`） |
 | 值被消费 | 驱动按 VarStore GUID + 偏移读变量，或经 PCD 间接引用 | DXE / PEI / SMM 驱动模块 |
 
-Killer 10.50 的 IFR 里，`VarOffset: 0x190` 出现次数为 0，连空 Prompt 的隐藏声明都没有。但上机把档案里 `Setup+0x190` 改成 `03`（Level 3）并通过 USB 档案载入后，重启仍保持 Level 3（真机实测）。
+Killer 10.50 的 IFR 里，`VarOffset: 0x190` 出现次数为 0，但上机把档案里 `Setup+0x190` 改成 `03`（Level 3）并通过 USB 档案载入后，重启LLC生效！
 
-### 后端对比证据
+### 后端对比
 
 Killer 10.50 与 Gaming K4 10.50 的固件模块对比：
 
-| 检查项 | 结果（静态对比） |
+| 检查项 | 结果 |
 |---|---|
-| FFS 模块 GUID 集合 | 各 549 个，差集 0 / 0 |
-| 内容逐字节相同的模块 | 19 个，含 `AodSetupDxe`、4 个 `CbsSetupDxe*`、`AmdPbsSetupDxe`、`CpuPei` |
-| 有真实内容差异的模块 | 只有 4 个：`GnbPei`（内存拓扑）、`NCT3933Pei`（Super I/O）、`NvramPei`（NVRAM 布局）、`Setup`（菜单 IFR） |
+| FFS 模块 GUID 集合 | 各549个，完全相同|
+| 内容相同的模块 | 19 个，含 `AodSetupDxe`、4 个 `CbsSetupDxe*`、`AmdPbsSetupDxe`、`CpuPei` |
+| 有真实内容差异的模块 | `GnbPei`（内存拓扑）、`NCT3933Pei`（Super I/O）、`NvramPei`（NVRAM 布局）、`Setup`（菜单 IFR） |
 | `IR35201Pei`（IR35201 PWM 控制器驱动） | 大小均为 4,288 B（TE 体），只差 8 个字节且每处都是 −1（`BD→BC`、`CE→CD` 等），属于 TE 重定位，逻辑等价 |
 | AOD 控制链 | `AodSetupDxe`、`AodSmmZp/Rv/Ssp`、`AodDxe` 两版逐字节相同；`AodSetupDxe` 含 PCD 引用 `PcdVfrOneof_AodLLCKCtrl` |
 
@@ -35,8 +25,6 @@ Killer 10.50 与 Gaming K4 10.50 的固件模块对比：
 
 - 在 `CbsBasePeiZP` 里扫描对 `0x18B / 0x18C / 0x190 / 0x194 / 0x196 / 0x197 / 0x19B` 这 7 个偏移的 `[reg+off]` 访存指令，Killer 与 K4 命中 7/7 且指令字节、文件偏移完全一致（例如 `0x197` 都在 `@0x028D8`，指令为 `8A 86 97 01 00 00 3A C3`），周边 4 个 256 B 窗口 0 差异。全模块 12,832 B 只有 30 处字节差，全部是 +1 的重定位字节。
 - `DramTweakerDxe` 中能扫到 `0x18B/0x194/0x196/0x197/0x19B` 的访问，且两版模块 SHA256 完全相同。
-
-disp32 字节模式扫描是弱证据：既可能命中无关缓冲区的同偏移访问，也扫不到走 PCD、SMM mailbox 或 HII 回调的间接读写。`0x190` 有上机实测背书，SOC LLC（`0x191`）在菜单里本来就能改；其余电压字段是否真正改变输出电压，还需要 SVI2 读数或万用表实测。
 
 ### 电压页 Form 0x29EC 的真实门控
 
@@ -55,49 +43,13 @@ VarStore Guid: EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9, VarStoreId: 0x2E, Size: 0x5
 ```
 
 两个字节偏移分别是 `+0x56` 和 `+0x57`（`0x255` 的隐藏 Numeric 声明在 IFR 行 7179）。
-
-这里有两个已知事实：第一，门控字节不在本工具改的 `Setup` 变量里，档案改字节动不了它们。第二，不能用"`DRAM` 变量不在 SPI NVAR 里 ⇒ `0x254` 必为 0"去推界面：实测 `DRAM` 确实不在 16 MB 的 278 条 NVAR / 123 个变量名中，也没有 `Default` 操作码，但上机页面有 7 项、SOC LLC 可改，正好对应 `0x254 == 1` 的分支。
-
+注意：不能用"`DRAM` 变量不在 SPI NVAR 里 ⇒ `0x254` 必为 0"去推界面：实测 `DRAM` 确实不在 16 MB 的 278 条 NVAR / 123 个变量名中，也没有 `Default` 操作码，但上机页面有 7 项、SOC LLC 可改，正好对应 `0x254 == 1` 的分支。
 尚未查明的是这块 `DRAM` VarStore 在运行期由谁分配和写入（推测是驱动运行期创建的未持久化缓冲区，此处无实证）。它不影响 `0x190` 改值生效，因为 `0x190` 根本没有 question，不受这条菜单门控约束。
 
 ---
-
-## 2. 写入路径：哪些被拦，哪些能通
-
-| 路径 | 拦截机制 | 实测结果 |
-|---|---|---|
-| UEFI Shell `setvar` / `dmpstore -l`，或 OS 下标准 `SetVariable` | SMM 全局变量写锁 | 全部 `Security Violation`，连新建无关变量都拒绝；BIOS 菜单内部改设置能保存 |
-| AFU 刷写（`/P` `/CAPSULE` `/N` 等）、Instant Flash | `iFlashDxe` 的 Secure Flash 签名校验 | 改区域 `#3` 内字节返回 exit 24；Instant Flash 点刷入弹校验失败并断电重启 |
-| Linux flashrom 直写 SPI（`-p internal:amd_imc_force=yes`） | 走 FCH SPI MMIO 直接写芯片，不经 UEFI 变量服务或 `iFlashDxe` | 可写。需 Linux（实测用 SystemRescue）、4 KB 扇区布局 `-l` 和全片 16 MB 备份；写错区域有变砖风险 |
-| CH341A 等外部编程器 | 物理读写 SPI 芯片 | 必定可写可恢复，作保底 |
-
-前两条免硬件路径在软接口层关闭；第三条 flashrom 能通是因为它在固件之外直写芯片，不是绕过了 SMM 写锁。
-
-### Secure Flash 校验范围与盲区实验细节
-
-签名信息（坐标基于 Killer 10.50 16 MB ROM）：
-
-- 签名 FFS 在 `0x94F078`，GUID `414D94AD-998D-47D2-BFCD-4E882241DE32`（FREEFORM，Size `0x102C`）。内含 `WIN_CERTIFICATE_UEFI_GUID`（`wType = 0x0EF1`，RSA2048_SHA256）和两个 `EFI_CERT_BLOCK_RSA_2048_SHA256`。
-- Killer SLI、Gaming K4 等型号在这块区域只差两段各 256 B 的签名（`0x94F1EC–0x94F2EB` 和 `0x94F3FC–0x94F4FB`），PublicKey 完全相同，是真实密钥签名。
-- 签名区域表在 `0x94FEC4`，每项 `0x18` 字节，共 20 项（17 项有效），各段长度相加恰好等于 `0x1000000`（16 MB），首尾相接无空洞。
-
-实测确定的边界：
-
-1. 区域 `#3` 主 BIOS FV（`0x9700C0–0xE00000`）：改 1 字节刷 AFU `/P` 返回 exit 24，在校验范围内。Setup 模块的改动包络（`0xA56A90–0xDBEA8A`）全在 `#3` 内，改 IFR 必被拦。
-2. 区域 `#4` AMI Logo 卷（`0x9500C0–0x9700C0`）：改 1 字节后 AFU `/P` 显示通过（exit 0，日志走完 Updating → Erasing → Verifying → Process completed，耗时 77 秒），但连续三次读回 SPI 都是 0 字节差异。`#4` 是固件拒绝写入的盲区，不是可写入口。
-3. 结论：本板软刷写的"写入集合 == 校验集合"，找不到"能写进去又不用过签名"的窗口。`/RECOVERY` 走同一机制。
-4. 不能拿区域表的 `flags` 字段猜校验范围。按 `flags & 0x200`、`flags & 0x600` 或 `a` 字段分界做过三种推断，结果互相矛盾，均被上面的盲区写入实验推翻。`flags` 的真实含义未解析出来。
-5. UBU 那种把签名区 pad 填 `0xFF` 的做法在本板失败：UBU v1.80 a3 用 `uefireplace` 会擦掉 `0x94F0A4–0x9500A4` 的描述符，而 `iFlashDxe` 里的 `FUN_00002ca4` 会在全镜像倒序扫描签名描述符（特征含 `414D94AD` / `5A88641B` / `4A3CA68B`），找不到就返回 `EFI_SECURITY_VIOLATION` 中止，不存在"没描述符就放行"的分支。
-6. BIOS 菜单里没有关闭 Secure Flash 的开关（`Rom Armor 2` 是 PSP 层选项，与此无关）。
-
----
-
-## 3. 走通的路径：U 盘用户配置档案
-
-### 3.1 文件格式
-
-实测档案固定为 61,525 字节：
-
+# 巧妙地越狱
+profile固定为61,525byte
+文件格式：
 | 文件偏移 | 内容 |
 |---|---|
 | `0x00` | 板型 ID，ASCII 32 字节（`"A1818"`） |
@@ -107,59 +59,26 @@ VarStore Guid: EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9, VarStoreId: 0x2E, Size: 0x5
 | `0x55` | u32 Setup 长度前缀（`0x280` = 640） |
 | `0x59`–`0x2D8` | 640 字节 Setup 变量原样副本 |
 | `0x2D9`–`0xDB3` | 档案体其余部分（其它变量数据） |
-| 之后 | 全零填充到文件末尾 |
+之后全零填充到文件末尾
 
-没有 CRC 或校验和（crc32、sum32 在多个范围上试过均不匹配），可以等长原地改字节：
+没有 CRC 或校验和，于是可以等长原地改字节（Thank You Assrock！）：
 
 ```text
 文件偏移 = Setup 数据起点 + VarOffset      （默认 0x59 + 0x190 = 0x1E9）
 ```
-
-### 3.2 为什么这条路径能写
-
-```text
-外部 SetVariable    → SMM 全局变量写锁（Security Violation）
-AFU / Instant Flash → Secure Flash 签名验证（exit 24）
-载入 USB 用户档案   → 固件内部恢复配置（两条外部校验都不在这条路径上）
-```
-
-机制层面（推断）：载入由固件内部的 Setup / 用户配置组件执行变量恢复，因此不经外部 `SetVariable` 锁和刷写签名验证。
-
-结果层面（实测，不依赖上述机制推断）：载入 `0x190 = 03` 的档案后重启，Level 3 保持有效。读回 SPI 镜像里出现了 8 个此前不存在、`+0x190` 与 `+0x191` 同时为 `03` 的副本，数据起点分别为：
+结果：载入 `0x190 = 03` 的档案后重启，Level 3 保持有效。读回 SPI 镜像里出现了 8 个此前不存在、`+0x190` 与 `+0x191` 同时为 `03` 的副本，数据起点分别为：
 
 ```text
 0x04B695  0x04BD4C  0x04BFD6  0x04C2A5  0x04C52F  0x04DD0F  0x04E7CC  0x04EA56
 ```
+但是：菜单里依然不会出现 CPU LLC 选项，换档只能换档案载入；载入会用档案内容整体替换当前 Setup 配置。
+## 失败的优雅路径
+我能不能用amisce优雅地改这东西？
 
-每个都与已知真副本只差 5–9 字节，结构验证通过。
+AMISCE 导出的文本配置脚本是纯 ASCII，共列出 429 个 IFR 中声明过的 question，按 `Token`（HII Token，不是 `VarOffset`）索引。但问题是`0x190` 在 IFR 里零引用，所以 AMISCE 根本改不到隐藏的 `0x190`。
+## 怎样在 SPI 里找到当前生效值
 
-代价：菜单里依然不会出现 CPU LLC 选项，换档只能换档案载入；载入会用档案内容整体替换当前 Setup 配置。
-
-### 3.3 旁证边界：2026-11-13 的 AMISCE 5.04 本地测试
-
-这部分记录一次本机做过的 AMI AMISCE 实验（文件在 `C:\BIOS-Work\killer\amisce504\AMISCE_V5.04\`，未包含在本仓库内），说明它证明了什么、没证明什么。
-
-AMISCE 导出的文本配置脚本是纯 ASCII（部分文件是奇数字节数，按 UTF-16 读会错位），共列出 429 个 IFR 中声明过的 question，按 `Token`（HII Token，不是 `VarOffset`）索引。`0x190` 在 IFR 里零引用，不在这 429 项里，所以 AMISCE 的这套文本脚本改不到隐藏的 `0x190`。
-
-五个留存文件的逐行对比结果：
-
-| 文件 | 时间 | 相对原始备份 `nvram_original_backup.txt` 的内容差异 |
-|---|---|---|
-| `nvram.txt` | 18:13 | 无差异 |
-| `nvram_test.txt` | 18:13 | 只把末尾 `Setup Prompt Timeout`（Token `0x1D9`）的 `Value` 从 `=<1>` 改成 `=<10>` |
-| `nvram_test2.txt` | 18:13 | 只把 `Clear MCA at warm rst`（Token `0x11`，脚本内 `Offset =12`）从 Disabled 改为 Enabled |
-| `verify.txt` | 18:18:02 | 与 `nvram_test2.txt` 的改动一致：`Clear MCA at warm rst` 读回为 Enabled；`Setup Prompt Timeout` 仍是原值 |
-| `verify2.txt` | 18:51:11 | 除文件名/时间注释行外与原始备份完全一致，`Clear MCA at warm rst` 又回到 Disabled |
-
-文件能证明的事实是 `Clear MCA at warm rst` 经历了 Disabled → Enabled → Disabled 的变化，且 `Setup Prompt Timeout` 那次数值修改没有在读回里生效。注意脚本里的 `Offset` 是所属 HII VarStore 内的偏移，不是 `Setup` 变量偏移（IFR 主文件里没有 `Clear MCA` 字样，它来自其它驱动提供的 HII 表单）。
-
-不能从文件证明的是写入者：目录里没有留存当时的 AMISCE 命令行参数，也没有记录 18:13 到 18:18 之间是否进过 BIOS Setup 界面手改这一项。因此这份记录不能用来推翻"外部 `SetVariable` 返回 Security Violation"的实测，也不能当作 AMISCE 绕锁成功或失败的定论。本工具仍只推荐已验证的 USB 档案通道。
-
----
-
-## 4. 读回检测：怎样在 SPI 里找到当前生效值
-
-### 4.1 副本为什么这么多，三种错误筛法
+### 副本为什么这么多？
 
 16 MB 镜像里有 150 个以上 `Setup` 同源副本，来自 NVRAM compaction 留下的历史版本，加上空名、异名、不同 NVAR size 的变体，它们的值并不相同。
 
@@ -351,20 +270,10 @@ Killer 的 Setup 模块里保留了那条被删 question 的两条字符串，�
 
 为什么 CPU LLC 的 Help 是 `FFSGUID:` 而旁边 SOC LLC 是英文说明文字：这是 ASRock 帮助系统的两种内容形式——`Help` 字段既可以填帮助文字，也可以用 `FFSGUID:` 指向一张示意图。这张图恰好就是给 CPU LLC 配的说明图（线条示意图），SOC LLC 配的是文字。字段语义到此就闭环了，不需要再往驱动或门控方向猜。
 
-### A.6 为什么不直接把 K4 的 question 补回 Killer
-
-不走 IFR 补丁路线的原因：
-
+### 为什么不直接把 K4 的 question 补回 Killer？
 1. QId 撞车：不能照搬 K4 的 `0xF9`，得在 Killer 上找未占用且未被条件表达式引用的 QId。
 2. 门控字节不同：K4 灰化门 `QId 0x206` 是 `AMICallback`（VarStore `0x5` `+0x00`，16 位）；Killer 对应的是 `QId 0x204`（`SystemAccess` VarStore `0x4` `+0x00`，8 位），不是同一个字节。如果把新 question 放进 Form `0x29EC` 内部，还会被 `0x254`/`0x255` 分支压制。
 3. 长度联动：一次插入 `OneOf` 及选项大约增加 61 字节 opcode，需要同步改 IFR/HII 相关长度、section/FFS 长度和卷内布局，再用独立解析器确认 IFR diff 只有新增那一块。
-4. 决定性障碍是刷不进去：改后的 Setup 落在签名区 `#3`，AFU 和 Instant Flash 都过不去 Secure Flash（exit 24）。要刷只能走 Linux flashrom 直写 SPI 或 CH341A 编程器，属于直接改写固件芯片的高风险操作。
+4.改了以后刷进去有砖的风险
 
-USB 用户配置档案路线不需要改 IFR、签名区或编程器，代价只是菜单里仍不出现条目、用多份档案切换档位。，IFR、签名区和编程器都不再是前提，代价只是菜单里仍不出现条目、用多份档案切换档位。
-
-## 相关工件指纹（便于复核 IFR 行号）
-
-本文引用的 Killer 10.50 IFR 行号对应下列锁定工件（与 `C:\bios\UEFI-Corpus` 语料库 golden 一致）：
-
-- Setup PE32 body：541,088 字节，SHA256 `22AED5331E5EA3195606646E7E7D4D27A8B7CF242D382405D665757761DFB16A`
-- IFR 文本 `setup.en-US.ifr.txt`：385,350 字节，SHA256 `F0B97B9CC44E5FAE5F38C672C0030D6CBB7ACF07868284C892E301BDE3826925`
+好消息：USB Profile路线完全不存在以上问题！
