@@ -1,32 +1,25 @@
 # asrock-profile-tool
 
-修改 ASRock BIOS 导出到 U 盘的用户配置档案，改档案里内嵌的 `Setup` 变量字节。
-用来开启菜单里没有、但固件仍会读取的隐藏设置，例如在 X370 Killer SLI 上开启 CPU 防掉压（Load-Line Calibration，`Setup+0x190`）。
+不需要任何破坏性的不可恢复手段，轻松恢复X370 killer SLI的CPU防掉压（CPU Load-Line Calibration，`Setup+0x190`）。
 
-不刷 BIOS，不用编程器，不改 IFR，不碰签名区。
-菜单里不会多出选项；改的是值，不是界面。
 
-原理推导与实验记录见 [HOW-IT-WORKS.md](HOW-IT-WORKS.md)。
+
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md)。
 **中文** ｜ [English](#english-documentation)
 
 ---
 
 # 中文
 
-## 使用前要知道的事
+## 注意！
 
-- **实测有效范围**：ASRock X370 Killer SLI 10.50。把 `Setup+0x190` 改为 `03` 并载入档案后，CPU LLC Level 3 重启后依然有效。
-- **载入档案会覆盖整套 BIOS 设置**，不只覆盖你改的那一项。正确顺序：先在 BIOS 里调好其它设置，导出一份档案，再拿这份档案来改。
-- **回滚方便**：本工具只改 U 盘文件，不写闪存芯片。在 BIOS 里载入改动前的原始档案即可恢复；如果参数太激进导致不开机，清 CMOS（断电扣电池或用跳线）就能回默认。不会把 BIOS 刷成砖。
-- **电压风险是真的**：不会变砖不等于乱改电压安全。`--vcore-fixed` 最高能写到 IFR 上限 2500 mV（超过 1550 mV 只警告不拦），`--byte` 也能写任意偏移。错误电压可能不开机，极端情况下伤硬件。
+- **仅在Rev 1.03的主板上实测过 CPU LLC 可生效！** 据推断，通用的CPULLC修改只适用于使用IR35201等纯数字pwm的主板，而常见的ISL95712需要硬件配合（比如X370 Gaming X的防掉压实现）
+- **作者不承担任何通过本工具修改vcore offset/LLC所造成的硬件损坏！**
 
-运行期直接写变量在 Killer 10.50 上走不通：UEFI Shell 下 `setvar`、`dmpstore -l` 一律返回 `Security Violation`（SMM 全局写锁），刷改过的 ROM 会被 Secure Flash 拦下。BIOS 自带的 U 盘档案载入由固件自己写 NVRAM，绕开了这两个入口。
+本工具的核心原理是通过Asrock uefi里的“通过usb驱动器载入超频配置”功能，通过注入Profile文件中的变量修改，相关字符串被删去但是后端仍然存在（类似X370 Gaming K4）的CPU LLC
+绕过**运行期直接写变量**（UEFI Shell 下 `setvar`、`dmpstore -l` 只会得到 `Security Violation` SMM 全局写锁 ）以及**Secure Flash**
 
-## 依赖
-
-Python 3.8+，只用标准库，无 GUI 依赖。Windows / Linux / macOS 都能跑 `python asrock_profile.py`；Windows 也可以直接用打包好的 `asrock_profile.exe`（仓库 `dist/` 或自行打包）。
-
-## 快速开始
+## Intro
 
 ### 双击 exe 或拖入档案
 
